@@ -3,13 +3,13 @@ package net.montoyo.wd.gal;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
-import java.util.function.IntConsumer;
-import java.util.zip.GZIPInputStream;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.function.BiConsumer;
+import java.util.zip.GZIPInputStream;
 import javax.net.ssl.HttpsURLConnection;
 
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
@@ -17,15 +17,27 @@ import static java.nio.file.StandardCopyOption.*;
 
 /** The client fetches the exact upstream engine matched to the bundled JS glue. */
 final class GalRuntime {
-    private static final URI SOURCE = URI.create("https://krkr2.fenghengzhi.com/index.wasm?v=40426910458-1");
+    // Only project-controlled constants are used for downloads and clickable help.
+    enum Source {
+        BUILD("固定构建", "https://66c8e44b.krkr2-pages.pages.dev/index.wasm"),
+        MAIN("主站", "https://krkr2.fenghengzhi.com/index.wasm?v=40426910458-1");
+
+        final String label;
+        final URI url;
+        Source(String label, String url) {
+            this.label = label;
+            this.url = URI.create(url);
+        }
+    }
+    static final int ATTEMPTS = 4;
     private static final String SHA = "be071f45c31ffe5f850d98e0241ca9ff2d7c5187abf4afb043ad8cab42aa0a7d";
     private static final int SIZE = 22_666_739;
     private static CompletableFuture<Path> current;
     private GalRuntime() {}
 
     // Concurrent screens share a single check and a single download. A manual retry may start a new one.
-    static synchronized CompletableFuture<Path> prepare(IntConsumer onDownload) {
-        if (current == null || current.isCompletedExceptionally()) {
+    static synchronized CompletableFuture<Path> prepare(BiConsumer<Source, Integer> onDownload) {
+        if (current == null || current.isDone()) {
             current = CompletableFuture.supplyAsync(() -> {
                 try {
                     return install(GalLibrary.root(), onDownload);
@@ -41,24 +53,31 @@ final class GalRuntime {
         return Files.isRegularFile(file, NOFOLLOW_LINKS) && Files.size(file) == SIZE && SHA.equals(GalLibrary.hash(file));
     }
 
-    static Path install(Path library, IntConsumer onDownload) throws IOException {
-        Path dir = library.resolve(".runtime");
+    static Path cacheFile(Path library) {
+        return library.resolve(".runtime").resolve("index.wasm");
+    }
+
+    static Path install(Path library, BiConsumer<Source, Integer> onDownload) throws IOException {
+        Path engine = cacheFile(library);
+        Path dir = engine.getParent();
         Files.createDirectories(dir);
         if (!Files.isDirectory(dir, NOFOLLOW_LINKS)) throw new IOException("KRKR 缓存目录不可用");
-        Path engine = dir.resolve("index.wasm");
         if (verified(engine)) return engine;
 
         for (int attempt = 1; ; attempt++) {
-            onDownload.accept(attempt);
+            // Fail over immediately. Retry both without compression if the first round fails.
+            Source source = attempt % 2 == 1 ? Source.BUILD : Source.MAIN;
+            onDownload.accept(source, attempt);
             try {
-                download(dir, engine, attempt);
+                download(engine, source, attempt <= 2);
                 return engine;
             } catch (IOException ex) {
-                if (attempt == 4) throw ex;
                 System.getLogger(GalRuntime.class.getName()).log(System.Logger.Level.WARNING,
-                        "KRKR download attempt " + attempt + " failed: " + ex);
+                        "KRKR " + source + " download attempt " + attempt + " failed: " + ex);
+                if (attempt >= ATTEMPTS) throw ex;
+                if (source == Source.BUILD) continue;
                 try {
-                    Thread.sleep(1000L << (attempt - 1));
+                    Thread.sleep(1_000L);
                 } catch (InterruptedException stop) {
                     Thread.currentThread().interrupt();
                     throw new InterruptedIOException("KRKR 下载中断");
@@ -67,14 +86,11 @@ final class GalRuntime {
         }
     }
 
-    private static void download(Path dir, Path engine, int attempt) throws IOException {
-        Path tmp = Files.createTempFile(dir, "index-", ".part");
+    private static void download(Path engine, Source source, boolean gzip) throws IOException {
+        Path tmp = Files.createTempFile(engine.getParent(), "index-", ".part");
         try {
-            // The build query and the canonical path may hit different upstream caches.
-            // The expected size and SHA-256 stay pinned for both.
-            URI source = attempt % 2 == 1 ? SOURCE : SOURCE.resolve("index.wasm");
-            var conn = (HttpsURLConnection) source.toURL().openConnection();
-            conn.setRequestProperty("Accept-Encoding", attempt == 4 ? "identity" : "gzip");
+            var conn = (HttpsURLConnection) source.url.toURL().openConnection();
+            conn.setRequestProperty("Accept-Encoding", gzip ? "gzip" : "identity");
             conn.setRequestProperty("Accept", "application/wasm");
             conn.setUseCaches(false);
             conn.setConnectTimeout(15_000);

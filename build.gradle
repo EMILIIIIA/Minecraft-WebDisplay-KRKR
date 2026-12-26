@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.141'
 }
 group = 'net.montoyo.wd'
-version = '2.5.1'
+version = '2.5.2'
 base.archivesName = 'WebDisplay-KRKR'
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 neoForge {

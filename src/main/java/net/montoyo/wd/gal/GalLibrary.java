@@ -30,8 +30,12 @@ public final class GalLibrary {
             return new Game(name(s[2]),s[0],size,null);
         }
     }
+    // Resolving the path must also work when directory creation fails.
+    static Path directory() {
+        return FMLPaths.CONFIGDIR.get().resolve("webdisplay-krkr");
+    }
     public static Path root() throws IOException {
-        Path root=FMLPaths.CONFIGDIR.get().resolve("webdisplay-krkr");
+        Path root=directory();
         Files.createDirectories(root);
         if (!Files.isDirectory(root,NOFOLLOW_LINKS)) throw new IOException("游戏目录不可用");
         return root;

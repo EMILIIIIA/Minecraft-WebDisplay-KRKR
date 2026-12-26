@@ -14,7 +14,7 @@
 
 1. 使用 Minecraft Java 1.21.1、Java 21 和 NeoForge。验证环境为 NeoForge 21.1.268、Windows x64。
 2. 退出游戏和服务端，删除旧版 WebDisplays、WebDisplay-KRKR 和独立 MCEF。客户端和独立服的 `mods/` 都只放一份[同版本 JAR](https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/latest)。依赖独立 MCEF 模组 ID 的其他模组可能不兼容。
-3. 客户端首次启动按需下载浏览器内核，首次运行 Gal 下载约 22 MiB 的 KRKR 引擎。校验通过后复用本机缓存。[手动安装与构建说明](BUILDING.md)
+3. 客户端首次启动按需下载浏览器内核。玩 Gal 时优先复用本机缓存，缺少有效引擎时先从固定构建下载，再尝试主站。下载失败后，聊天栏会显示两个下载链接和本机保存路径。[手动安装与构建说明](BUILDING.md)
 
 ## 开始使用
 

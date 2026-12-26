@@ -28,6 +28,12 @@ public final class GalMenu extends Screen {
     }
     private void recoverButtons(GalClient.Slot slot){
         add("返回",w-55,8,46,()->{recovery=false;rebuild();});
+        if(slot.engineUnavailable){
+            add("引擎安装说明",w-151,8,92,()->{
+                minecraft.setScreen(null);
+                if(minecraft.player!=null)minecraft.player.displayClientMessage(GalClient.engineHelp(),false);
+            });
+        }
         add("仅重连我",10,32,68,()->{slot.recover(0);minecraft.setScreen(null);});
         add("导出诊断",82,32,68,slot::report);
         if(!canEdit())return;

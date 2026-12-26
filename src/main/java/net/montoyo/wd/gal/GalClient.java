@@ -1,6 +1,8 @@
 package net.montoyo.wd.gal;
 
+import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
 import net.montoyo.wd.compat.ScreenSpace;
 import net.montoyo.wd.entity.ScreenBlockEntity;
@@ -46,6 +48,23 @@ public final class GalClient {
         status=msg;
         if(MC.player!=null)MC.player.displayClientMessage(Component.literal("[WebDisplay-KRKR] "+msg),false);
     }
+    // Keep local filesystem details on this client, including for non-owner viewers.
+    static Component engineHelp() {
+        var file=GalRuntime.cacheFile(GalLibrary.directory()).toAbsolutePath().normalize();
+        var help=Component.literal("[WebDisplay-KRKR] 请手动下载 index.wasm");
+        for(var source:GalRuntime.Source.values()){
+            var url=source.url.toString();
+            help.append("\n"+source.label+"  ").append(Component.literal(url).withStyle(style->style
+                    .withColor(ChatFormatting.AQUA).withUnderlined(true)
+                    .withClickEvent(new ClickEvent(ClickEvent.Action.OPEN_URL,url))));
+        }
+        help.append("\n保存为  ").append(Component.literal(file.toString()).withStyle(ChatFormatting.YELLOW));
+        help.append(" ").append(Component.literal("[复制目录]").withStyle(style->style
+                .withColor(ChatFormatting.GREEN).withUnderlined(true)
+                .withClickEvent(new ClickEvent(ClickEvent.Action.COPY_TO_CLIPBOARD,file.getParent().toString()))));
+        return help.append("\n保存后打开 Gal → 恢复 → 仅重连我，重新校验。");
+    }
+
     private static void refresh(){
         if(scan==null) scan=CompletableFuture.supplyAsync(()->{
             try{return GalLibrary.scan();}catch(IOException e){throw new CompletionException(e);}
@@ -152,6 +171,7 @@ public final class GalClient {
         ScreenData data;
         GalWeb web;
         CompletableFuture<java.nio.file.Path> engine;
+        boolean engineUnavailable;
         WDClientBrowser browser;
         boolean failed;
         double distance;
@@ -166,7 +186,7 @@ public final class GalClient {
         String lastMode="none",lastDigest="",trap="";
         void queryHistory(){history.clear();offer.with(HISTORY,0,"").send();}
         void report(){
-            var text="WebDisplay-KRKR 2.5.1 / 11\ngameSha256="+game.sha()+"\nreasonCode="+lastReason+
+            var text="WebDisplay-KRKR 2.5.2 / 11\ngameSha256="+game.sha()+"\nreasonCode="+lastReason+
                     "\nwasm="+trap+"\nlaunchStage="+stage()+"\nfailedStage="+failedStage+
                     "\nfailedStep="+lastFailure+"\nlastMode="+lastMode+"\nlastDialogueSha256="+lastDigest+
                     "\nstep="+step+"\nstate="+(state==null?"none":state.mode())+"\nsilentTicks="+silentTicks+"\n";
@@ -195,6 +215,7 @@ public final class GalClient {
         }
         void recover(int reason){
             boolean manual=reason==0;
+            if(manual)engineUnavailable=false;
             if(reason==1)cautious=true;
             int faultStep=incoming==null?step:incoming.seq;
             if(!manual){
@@ -256,17 +277,21 @@ public final class GalClient {
                     }
                     return;
                 }
-                if(engine==null)engine=GalRuntime.prepare(attempt->MC.execute(()->
-                        notice(attempt==1?"正在下载 KRKR 引擎（约 22 MiB），校验后将保存在本机":
-                                "KRKR 引擎下载中断或校验失败，正在重试（"+attempt+"/4）")));
+                if(engine==null)engine=GalRuntime.prepare((source,attempt)->MC.execute(()->{
+                    if(slots.get(offer.id())!=this||!tracking)return;
+                    notice(attempt==1?"正在从固定构建下载 KRKR 引擎（约 22 MiB）":
+                            "KRKR 引擎下载或校验失败，切换到"+source.label+"（"+attempt+"/"+GalRuntime.ATTEMPTS+"）");
+                }));
                 if(!engine.isDone())return;
                 if(engine.isCompletedExceptionally()){
                     try{engine.join();}catch(CompletionException ex){
                         com.mojang.logging.LogUtils.getLogger().warn("KRKR engine unavailable",ex.getCause());
                         notice("KRKR 引擎未就绪 · "+ex.getCause().getMessage());
                     }
-                    engine=null;failed=true;offer.with(READY,0,"").send();
-                    notice("无法下载或校验 KRKR 引擎。可按 README 将 index.wasm 放到 config/webdisplay-krkr/.runtime/，然后在 Gal → 恢复 中重试");
+                    engine=null;failed=true;engineUnavailable=true;generation++;
+                    offer.with(READY,0,"").send();
+                    status="引擎未就绪，请在恢复页查看下载地址";
+                    if(MC.player!=null)MC.player.displayClientMessage(engineHelp(),false);
                     return;
                 }
                 try{
@@ -276,6 +301,7 @@ public final class GalClient {
                     }),(token,body)->MC.execute(()->{
                         if(incarnation==instance&&web!=null&&slots.get(offer.id())==this)saved(token,body);
                     }));
+                    engine=null;engineUnavailable=false;
                     data=current;
                     com.mojang.logging.LogUtils.getLogger().info("KRKR loading room={} face={} resolution={}x{}",
                             offer.id(),offer.face(),data.resolution.x,data.resolution.y);

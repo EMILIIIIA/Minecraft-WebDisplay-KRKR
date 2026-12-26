@@ -1,4 +1,4 @@
-WebDisplay-KRKR 2.5.1
+WebDisplay-KRKR 2.5.2
 Independent fork of WebDisplays REMASTER 2.1.0 for NeoForge 1.21.1.
 WebDisplays and the independent additions in this fork use the MIT license.
 Original WebDisplays by BARBOTIN Nicolas (Montoyo), CinemaMod Group and contributors.
@@ -20,5 +20,5 @@ Includes a modified MCEF library from CinemaMod under LGPL-2.1-or-later.
 Full text, change notice and JCEF notices are in the nested library JAR.
 Source, including build scripts and the modified library, is available
 with this release at
-https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.5.1
+https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.5.2
 See THIRD_PARTY_NOTICES.md for applicable licenses and provenance.
