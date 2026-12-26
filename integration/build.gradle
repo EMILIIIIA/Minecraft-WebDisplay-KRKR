@@ -1,0 +1,96 @@
+plugins {
+    id 'java'
+    id 'net.neoforged.moddev' version '2.0.141'
+}
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+def runDir = file('run')
+def testSable = providers.gradleProperty('testSable').getOrElse('false').toBoolean()
+if (testSable) {
+    sourceSets.main.java.srcDir('src/sable/java')
+    def api = file(providers.gradleProperty('sableJar').get())
+    dependencies { compileOnly files(zipTree(api).matching { include 'META-INF/jarjar/sable-companion-*.jar' }.singleFile) }
+}
+neoForge {
+    version = '21.1.268'
+    mods { wdtest { sourceSet sourceSets.main } }
+    runs {
+        server {
+            server()
+            jvmArgument '-Xlog:class+load=info:file=wd-classes.log'
+            gameDirectory = runDir
+            systemProperty 'wdtest.signals', providers.gradleProperty('signals').getOrElse('')
+            systemProperty 'wdtest.round', providers.gradleProperty('round').getOrElse('1')
+            programArguments.add('--nogui')
+        }
+        client {
+            client()
+            gameDirectory = runDir
+            systemProperty 'wdtest.branch', providers.gradleProperty('branch').getOrElse('false')
+            systemProperty 'wdtest.gal', providers.gradleProperty('gal').getOrElse('false')
+            systemProperty 'wdtest.controls', providers.gradleProperty('controls').getOrElse('false')
+            systemProperty 'wdtest.activation', providers.gradleProperty('activation').getOrElse('false')
+            systemProperty 'wdtest.sable', testSable.toString()
+            systemProperty 'mcef.muteAudio', 'true'
+            if (providers.gradleProperty('peer').isPresent()) {
+                def peer = providers.gradleProperty('peer').get()
+                systemProperty 'wdtest.peer', peer
+                systemProperty 'wdtest.youtube', providers.gradleProperty('youtube').getOrElse('false')
+                systemProperty 'wdtest.signals', providers.gradleProperty('signals').get()
+                systemProperty 'wdtest.round', providers.gradleProperty('round').getOrElse('1')
+                programArguments.addAll('--username', peer == 'host' ? 'WDHost' : 'WDGuest')
+            }
+            systemProperty 'wdtest.baseline', providers.gradleProperty('baseline').getOrElse('false')
+            if (providers.gradleProperty('testLibraries').isPresent())
+                systemProperty 'mcef.libraries.path', file(providers.gradleProperty('testLibraries').get()).absolutePath
+        }
+    }
+}
+dependencies { compileOnly fileTree(new File(runDir,'mods')) { include '*.jar' } }
+// The compiler needs the browser API. Only the actual mod goes in run/mods.
+fileTree(new File(runDir, 'mods')).matching { include 'WebDisplay-KRKR-*.jar' }.each { outer ->
+    def embedded = zipTree(outer).matching { include 'META-INF/jarjar/*mcef*.jar' }
+    dependencies { compileOnly files(embedded.files) }
+}
+tasks.named('runClient') {
+    def result = new File(runDir,'wdtest.result')
+    doFirst {
+        runDir.mkdirs()
+        def options = new File(runDir, 'options.txt')
+        if (!options.exists()) options.text = '''version:3955
+onboardAccessibility:false
+overrideWidth:850
+overrideHeight:480
+renderDistance:3
+simulationDistance:5
+maxFps:60
+soundCategory_master:0.0
+pauseOnLostFocus:false
+'''
+        def config = new File(runDir, 'config/webdisplays_common.toml')
+        config.parentFile.mkdirs()
+        if (!config.exists()) config.text = '[mini_server]\nminiserv_port = 0\n'
+        result.text = 'pending'
+    }
+    doLast {
+        if (result.text != 'PASS') throw new GradleException('See WD_TEST output for details.')
+    }
+}
+
+// Move the version out of the launcher response file so Win32 CEF also sees it.
+tasks.named('runClient') {
+    if (providers.gradleProperty('launcherArgs').isPresent()) {
+        doFirst {
+            def argFile = file('build/moddev/clientRunProgramArgs.txt')
+            def raw = argFile.readLines('UTF-8')
+            int n = raw.indexOf('--version')
+            if(n < 0 || n+1>=raw.size() || !getArgs().first().startsWith('@')) throw new GradleException("Unexpected dev launch arguments")
+            String flag = raw.remove(n)
+            String version = raw.remove(n)
+            def withoutVersion = new File(argFile.parentFile,'clientLauncherArgs.txt')
+            withoutVersion.setText(raw.join(System.lineSeparator())+System.lineSeparator(),'UTF-8')
+            def argPath=getArgs().first().replace(argFile.name,withoutVersion.name)
+            setArgs([argPath, flag, version])
+            println "MCEF launcher regression: literal "+flag+" "+version
+        }
+    }
+}

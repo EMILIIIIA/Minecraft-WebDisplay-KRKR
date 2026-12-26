@@ -1,0 +1,10 @@
+{
+  "name": "webdisplays-keyboard-assets",
+  "private": true,
+  "scripts": {
+    "generate": "node generate.cjs"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "0.1.80"
+  }
+}

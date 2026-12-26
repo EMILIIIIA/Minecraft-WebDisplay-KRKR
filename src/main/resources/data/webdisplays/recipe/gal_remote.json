@@ -1,0 +1,6 @@
+{
+  "type": "minecraft:crafting_shapeless",
+  "category": "redstone",
+  "ingredients": [{"item":"webdisplays:keyboard"},{"item":"minecraft:redstone"}],
+  "result": {"id":"webdisplays:gal_remote","count":1}
+}

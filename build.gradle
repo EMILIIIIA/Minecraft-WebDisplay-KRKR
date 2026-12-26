@@ -1,0 +1,86 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.141'
+}
+group = 'net.montoyo.wd'
+version = '2.5.1'
+base.archivesName = 'WebDisplay-KRKR'
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+neoForge {
+    version = '21.1.268'
+    mods { webdisplays { sourceSet sourceSets.main } }
+}
+// Jade and Sable are optional at runtime. Their classes are not shipped in this jar.
+def jadeFile = file(providers.gradleProperty('jadeJar').getOrElse('libs/jade.jar'))
+if (!jadeFile.isFile()) throw new GradleException('Supply Jade for NeoForge 1.21.1 with -PjadeJar=<path> or libs/jade.jar')
+def sableFile = file(providers.gradleProperty('sableJar').getOrElse('libs/sable.jar'))
+if (!sableFile.isFile()) throw new GradleException('Supply Sable 2.0.6 for NeoForge 1.21.1 with -PsableJar=<path> or libs/sable.jar')
+def companionFile = zipTree(sableFile).matching { include 'META-INF/jarjar/sable-companion-*.jar' }.singleFile
+dependencies {
+    compileOnly project(':mcef')
+    jarJar project(':mcef')
+    compileOnly files(sableFile, companionFile, jadeFile)
+}
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+processResources {
+    from('mcef/src/main/resources') { include 'assets/mcef/**', 'mcef.mixins.json' }
+}
+jar {
+    from(['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'LICENSES']) { into 'META-INF/licenses/webdisplays' }
+    manifest.attributes('Implementation-Title': 'WebDisplay-KRKR',
+                      'Implementation-Version': project.version)
+}
+
+def wdAssets = file('src/main/resources/assets/webdisplays')
+tasks.register('checkWebDisplaysResources') {
+    inputs.dir(wdAssets)
+    doLast {
+        def parse = { File path -> new groovy.json.JsonSlurper().parse(path, 'UTF-8') }
+        def reference = parse(new File(wdAssets, 'lang/en_us.json'))
+        def placeholders = { String value -> value.findAll(/%(?:[0-9]+\$)?[sd]/) }
+        fileTree(new File(wdAssets, 'lang')).matching { include '*.json' }.each { lang ->
+            def actual = parse(lang)
+            if (reference.keySet() != actual.keySet()) {
+                throw new GradleException("Translation keys differ in $lang.name. Missing ${reference.keySet() - actual.keySet()}, extra ${actual.keySet() - reference.keySet()}")
+            }
+            reference.each { key, value ->
+                if (!actual[key]?.trim() || placeholders(value) != placeholders(actual[key]))
+                    throw new GradleException("Invalid translation in $lang.name for $key")
+            }
+        }
+        def sprite = new File(wdAssets, 'textures/item/upgrade.png')
+        def image = javax.imageio.ImageIO.read(sprite)
+        def animation = parse(new File(sprite.path + '.mcmeta')).animation
+        if (image.width != animation.width || animation.width != animation.height ||
+                image.height % animation.height != 0 ||
+                animation.frames.toSet() != (0..<image.height.intdiv(animation.height)).toSet())
+            throw new GradleException('Upgrade animation must cover every square frame in the sprite')
+        logger.lifecycle("Checked ${reference.size()} translations per locale and ${animation.frames.toSet().size()} upgrade frames")
+    }
+}
+tasks.named('check') { dependsOn 'checkWebDisplaysResources' }
+
+tasks.register('checkRoomBookmarks', JavaExec) {
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'net.montoyo.wd.gal.RoomBookmarkChecks'
+}
+tasks.named('check') { dependsOn 'checkRoomBookmarks' }
+
+// Isolate the mock HTTPS handler in a disposable JVM, using a locally supplied engine fixture.
+tasks.register('checkEngineCache', JavaExec) {
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'net.montoyo.wd.gal.GalRuntimeChecks'
+    doFirst {
+        def wasm = providers.gradleProperty('wasmFixture').orNull
+        if (!wasm || !file(wasm).isFile()) throw new GradleException('Specify -PwasmFixture=<matching index.wasm>')
+        args file(wasm).absolutePath
+    }
+}

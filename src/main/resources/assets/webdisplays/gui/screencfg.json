@@ -1,0 +1,298 @@
+{
+  "controls": [
+    {
+      "type": "UpgradeGroup",
+      "name": "ugUpgrades",
+      "x": 0,
+      "y": 216,
+      "width": "friendsWidth",
+      "height": 16
+    },
+    {
+      "type": "Label",
+      "label": "$webdisplays.gui.seturl.url",
+      "x": 0,
+      "y": 0,
+      "shadowed": true,
+      "color": "#ACDDF8"
+    },
+    {
+      "type": "Label",
+      "name": "lblOwner",
+      "label": "$webdisplays.gui.screencfg.owner",
+      "x": 66,
+      "y": 0,
+      "shadowed": true,
+      "color": "#D5DFE8"
+    },
+    {
+      "type": "TextField",
+      "name": "tfURL",
+      "x": 0,
+      "y": 12,
+      "width": "panel - 178",
+      "maxLength": 32767
+    },
+    {
+      "type": "Button",
+      "name": "btnGal",
+      "label": "Gal",
+      "x": "panel - 174",
+      "y": 13,
+      "width": 37
+    },
+    {
+      "type": "YTButton",
+      "name": "btnYT",
+      "label": "YT",
+      "x": "panel - 134",
+      "y": 13,
+      "width": 20,
+      "urlField": "tfURL"
+    },
+    {
+      "type": "Button",
+      "name": "btnOk",
+      "label": "$webdisplays.gui.seturl.ok",
+      "x": "panel - 110",
+      "y": 13,
+      "width": 53
+    },
+    {
+      "type": "Button",
+      "name": "btnClose",
+      "label": "$webdisplays.gui.screencfg.close",
+      "x": "panel - 54",
+      "y": 13,
+      "width": 54
+    },
+    {
+      "type": "Label",
+      "label": "$webdisplays.gui.screencfg.friends",
+      "x": 0,
+      "y": 41,
+      "color": "#ACDDF8"
+    },
+    {
+      "type": "List",
+      "name": "lstFriends",
+      "x": 0,
+      "y": 53,
+      "width": "friendsWidth",
+      "height": 119,
+      "selectionColor": "#FF9999",
+      "emptyLabel": "$webdisplays.gui.screencfg.emptyfriends"
+    },
+    {
+      "type": "TextField",
+      "name": "tfFriend",
+      "x": 0,
+      "y": 176,
+      "width": "friendsWidth - 24",
+      "maxLength": 128
+    },
+    {
+      "type": "Button",
+      "name": "btnAdd",
+      "x": "friendsWidth - 20",
+      "y": 177,
+      "width": 20,
+      "label": "+"
+    },
+    {
+      "type": "Label",
+      "x": 0,
+      "y": 204,
+      "label": "$webdisplays.gui.screencfg.upgrades",
+      "color": "#ACDDF8"
+    },
+    {
+      "type": "ControlGroup",
+      "name": "grpFriends",
+      "x": "friendsWidth + 4",
+      "y": 40,
+      "label": "$webdisplays.gui.screencfg.friendrights",
+      "width": "permissionsWidth",
+      "height": 112,
+      "childs": [
+        {
+          "type": "CheckBox",
+          "name": "boxFSetUrl",
+          "x": 0,
+          "y": 0,
+          "label": "$webdisplays.gui.screencfg.seturl"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxFClick",
+          "x": 0,
+          "y": 16,
+          "label": "$webdisplays.gui.screencfg.click"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxFFriends",
+          "x": 0,
+          "y": 32,
+          "label": "$webdisplays.gui.screencfg.friendlist",
+          "tooltip": "$webdisplays.gui.screencfg.friendlist.tip"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxFOthers",
+          "x": 0,
+          "y": 48,
+          "label": "$webdisplays.gui.screencfg.otherrights",
+          "tooltip": "$webdisplays.gui.screencfg.otherrights.tip"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxFUpgrades",
+          "x": 0,
+          "y": 64,
+          "label": "$webdisplays.gui.screencfg.mupgrades"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxFResolution",
+          "x": 0,
+          "y": 80,
+          "label": "$webdisplays.gui.screencfg.mres"
+        }
+      ],
+      "labelColor": "#ACDDF8"
+    },
+    {
+      "type": "ControlGroup",
+      "name": "grpOthers",
+      "x": "friendsWidth + 4",
+      "y": 154,
+      "label": "$webdisplays.gui.screencfg.otherrightslabel",
+      "width": "permissionsWidth",
+      "height": 80,
+      "childs": [
+        {
+          "type": "CheckBox",
+          "name": "boxOSetUrl",
+          "x": 0,
+          "y": 0,
+          "label": "$webdisplays.gui.screencfg.seturl"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxOClick",
+          "x": 0,
+          "y": 16,
+          "label": "$webdisplays.gui.screencfg.click"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxOUpgrades",
+          "x": 0,
+          "y": 32,
+          "label": "$webdisplays.gui.screencfg.mupgrades"
+        },
+        {
+          "type": "CheckBox",
+          "name": "boxOResolution",
+          "x": 0,
+          "y": 48,
+          "label": "$webdisplays.gui.screencfg.mres"
+        }
+      ],
+      "labelColor": "#ACDDF8"
+    },
+    {
+      "type": "Label",
+      "x": "settingsX",
+      "y": 41,
+      "label": "$webdisplays.gui.screencfg.resolution",
+      "color": "#ACDDF8"
+    },
+    {
+      "type": "TextField",
+      "name": "tfResX",
+      "x": "settingsX",
+      "y": 53,
+      "width": "halfRes",
+      "maxLength": 4
+    },
+    {
+      "type": "TextField",
+      "name": "tfResY",
+      "x": "settingsX + halfRes + 4",
+      "y": 53,
+      "width": "halfRes",
+      "maxLength": 4
+    },
+    {
+      "type": "Button",
+      "name": "btnSetRes",
+      "x": "settingsX",
+      "y": 78,
+      "width": "settingsWidth",
+      "label": "$webdisplays.gui.screencfg.setres",
+      "active": false
+    },
+    {
+      "type": "CheckBox",
+      "name": "cbLockRatio",
+      "x": "settingsX",
+      "y": 100,
+      "label": "$webdisplays.gui.screencfg.lockratio",
+      "checked": true
+    },
+    {
+      "type": "Button",
+      "name": "btnChangeRot",
+      "x": "settingsX",
+      "y": 117,
+      "height": 17,
+      "width": "settingsWidth"
+    },
+    {
+      "type": "Button",
+      "name": "btnDeactivate",
+      "x": "settingsX",
+      "y": 154,
+      "height": 16,
+      "width": "settingsWidth",
+      "label": "$webdisplays.gui.screencfg.deactivate",
+      "tooltip": "$webdisplays.gui.screencfg.deactivate.tip"
+    },
+    {
+      "type": "Label",
+      "x": "settingsX",
+      "y": 172,
+      "label": "$webdisplays.gui.screencfg.videosync",
+      "color": "#ACDDF8"
+    },
+    {
+      "type": "CheckBox",
+      "name": "cbSyncEnabled",
+      "x": "settingsX",
+      "y": 183,
+      "label": "$webdisplays.gui.screencfg.syncenabled",
+      "tooltip": "$webdisplays.gui.screencfg.syncenabled.tooltip"
+    },
+    {
+      "type": "Button",
+      "name": "btnSyncVideo",
+      "x": "settingsX",
+      "y": 200,
+      "width": "settingsWidth",
+      "label": "$webdisplays.gui.screencfg.syncnow",
+      "tooltip": "$webdisplays.gui.screencfg.syncnow.tooltip"
+    },
+    {
+      "type": "Label",
+      "name": "lblSyncMaster",
+      "x": "settingsX",
+      "y": 224,
+      "label": "",
+      "shadowed": true,
+      "color": "#B7C8D5"
+    }
+  ],
+  "center": true
+}

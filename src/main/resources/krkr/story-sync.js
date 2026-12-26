@@ -1,0 +1,301 @@
+// Kirikiroid2-Web local story port. Commands use fixed numeric parameters.
+// Game script and dialogue stay in this VM.
+(() => {
+  'use strict';
+  // Install before the SDL and OpenAL contexts are created. Preserve the game's
+  // own mixer levels by routing just the final connection through a master gain.
+  const masters = new Map();
+  let level = Math.max(0,Math.min(100,Number(new URL(location.href).searchParams.get('wdVolume') ?? 100))) / 100;
+  if (!Number.isFinite(level)) level=1;
+  if (window.AudioNode && window.AudioDestinationNode) {
+    const proto=AudioNode.prototype, link=proto.connect, unlink=proto.disconnect;
+    proto.connect=function(dest,...ports) {
+      if (!(dest instanceof AudioDestinationNode) || dest.context!==this.context) return link.call(this,dest,...ports);
+      let master=masters.get(dest);
+      if (!master) {
+        master=this.context.createGain();
+        master.gain.value=level;
+        link.call(master,dest);
+        masters.set(dest,master);
+        this.context.addEventListener('statechange',()=>{
+          if (dest.context.state==='closed') masters.delete(dest);
+        });
+      }
+      link.call(this,master,...ports);
+      return dest;
+    };
+    proto.disconnect=function(...args) {
+      if (args.length && masters.has(args[0])) args[0]=masters.get(args[0]);
+      return unlink.apply(this,args);
+    };
+  }
+  const utf16 = new TextDecoder('utf-16le');
+  function wide(str) {
+    const a = new Uint16Array(str.length + 1);
+    a[0] = 0xfeff;
+    for (let i=0; i<str.length; ++i) a[i+1]=str.charCodeAt(i);
+    return new Uint8Array(a.buffer);
+  }
+  let epoch=0, mounted=false, latest=null, busy=false, revision=0;
+  async function deliver() {
+    if (busy) return;
+    busy=true;
+    try {
+      while (latest) {
+        const body=latest;
+        const res=await fetch('state',{method:'POST',body,cache:'no-store'});
+        if (!res.ok) throw Error('Story port '+res.status);
+        if (latest===body) latest=null;
+      }
+    } catch (e) {
+      if (latest) setTimeout(deliver,500);
+    } finally { busy=false; }
+  }
+  // Only the serialized game data crosses the room boundary. A KAGEnv
+  // bookmark needs its BMP wrapper, so recreate blank pixels locally.
+  function archive(bytes) {
+    if (!bytes || bytes.length<56) throw Error('Missing room bookmark');
+    const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    const off=v.getUint32(2,true), w=v.getUint32(18,true), h=v.getUint32(22,true);
+    if (v.getUint16(0,true)!==0x4d42||v.getUint16(28,true)!==24||
+        w<1||h<1||w>2048||h>2048||off!==54+((w*3+3)&~3)*h||
+        off>=bytes.length||bytes.length-off>1048572) throw Error('Unknown KAG bookmark');
+    const data=new Uint8Array(4+bytes.length-off);
+    const meta=new DataView(data.buffer);
+    meta.setUint16(0,w,true);meta.setUint16(2,h,true);
+    data.set(bytes.subarray(off),4);
+    return data;
+  }
+  function expand(bytes) {
+    if (bytes.length<6||bytes.length>1048576) throw Error('Invalid bookmark length');
+    const meta=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    const w=meta.getUint16(0,true),h=meta.getUint16(2,true);
+    if(w<1||h<1||w>2048||h>2048) throw Error('Invalid bookmark dimensions');
+    const off=54+((w*3+3)&~3)*h;
+    const raw=new Uint8Array(off+bytes.length-4),v=new DataView(raw.buffer);
+    v.setUint16(0,0x4d42,true);v.setUint32(2,off,true);v.setUint32(10,54,true);
+    v.setUint32(14,40,true);v.setUint32(18,w,true);v.setUint32(22,h,true);
+    v.setUint16(26,1,true);v.setUint16(28,24,true);
+    raw.set(bytes.subarray(4),off);
+    return raw;
+  }
+  let hoverSerial=0;
+  let active=0, canAdvance=false, movie=null, opening=true, introTimer=0, inputTimer=0;
+  function endOpening() {
+    opening=false;
+    clearTimeout(introTimer);
+    if (mounted) window.VLFS.registerOverlayFile('/wd-opening.txt',wide('0\n'));
+  }
+  function reply(id,body) {
+    if(id!==active)return;
+    active=0;
+    fetch('room-'+id,{method:'POST',body,cache:'no-store'}).catch(()=>{});
+  }
+  // A trapped WASM instance can no longer produce truthful heartbeats.
+  let fault=false;
+  function reportTrap(error) {
+    if(!mounted||fault||!(error instanceof WebAssembly.RuntimeError))return;
+    fault=true;
+    // Keep only the trap kind and numeric frames. A full stack would also
+    // contain the local player URL and potentially user-provided paths.
+    const kind=/table index is out of bounds/i.test(error.message)?'table':
+        /unreachable/i.test(error.message)?'unreachable':'other';
+    const frames=Array.from(String(error.stack||'').matchAll(/wasm-function\[(\d{1,8})\]:(0x[\da-f]{1,12})/ig),
+        m=>m[1]+'@'+m[2]).slice(0,8);
+    latest='TRAP:'+kind+':'+frames.join(',');
+    deliver();
+  }
+  window.addEventListener('error',ev=>reportTrap(ev.error));
+  window.addEventListener('unhandledrejection',ev=>reportTrap(ev.reason));
+  // CEF can deliver GLFW input with an empty DOM code. SDL uses the
+  // physical code for its key-state table, independently of text input.
+  const special={
+    32:['Space',32,' '],39:['Quote',222,"'"],44:['Comma',188,','],45:['Minus',189,'-'],
+    46:['Period',190,'.'],47:['Slash',191,'/'],59:['Semicolon',186,';'],61:['Equal',187,'='],
+    91:['BracketLeft',219,'['],92:['Backslash',220,'\\'],93:['BracketRight',221,']'],96:['Backquote',192,'`'],
+    161:['IntlBackslash',226],162:['IntlRo',226],
+    256:['Escape',27],257:['Enter',13],258:['Tab',9],259:['Backspace',8],260:['Insert',45],
+    261:['Delete',46],262:['ArrowRight',39],263:['ArrowLeft',37],264:['ArrowDown',40],265:['ArrowUp',38],
+    266:['PageUp',33],267:['PageDown',34],268:['Home',36],269:['End',35],280:['CapsLock',20],
+    281:['ScrollLock',145],282:['NumLock',144],283:['PrintScreen',44],284:['Pause',19],
+    330:['NumpadDecimal',110,'.'],331:['NumpadDivide',111,'/'],332:['NumpadMultiply',106,'*'],
+    333:['NumpadSubtract',109,'-'],334:['NumpadAdd',107,'+'],335:['NumpadEnter',13,'Enter'],
+    336:['NumpadEqual',187,'='],348:['ContextMenu',93]
+  };
+  function keyInfo(k) {
+    if (k>=65 && k<=90) return ['Key'+String.fromCharCode(k),k,String.fromCharCode(k+32)];
+    if (k>=48 && k<=57) return ['Digit'+(k-48),k,String(k-48)];
+    if (k>=290 && k<=314) return ['F'+(k-289),112+k-290];
+    if (k>=320 && k<=329) return ['Numpad'+(k-320),96+k-320,String(k-320)];
+    if (k>=340 && k<=347) {
+      const i=(k-340)%4, key=['Shift','Control','Alt','Meta'][i];
+      return [key+(k>=344?'Right':'Left'),[16,17,18,k>=344?92:91][i],key];
+    }
+    return special[k];
+  }
+  const pressed=new Map();
+  function physicalKey(k,down,mods,repeat) {
+    const info=keyInfo(k);
+    if (!info) return;
+    const [code,num,key=code]=info;
+    const location=k>=320&&k<=336?3:k>=340&&k<=347?(k>=344?2:1):0;
+    const dispatch=()=> {
+      const event=new KeyboardEvent(down?'keydown':'keyup',{
+        key:(mods&1)&&k>=65&&k<=90?key.toUpperCase():key,code,location,keyCode:num,which:num,
+        repeat:down&&repeat,shiftKey:!!(mods&1),ctrlKey:!!(mods&2),altKey:!!(mods&4),
+        metaKey:!!(mods&8),bubbles:true,cancelable:true
+      });
+      (document.getElementById('canvas')||document).dispatchEvent(event);
+    };
+    const old=pressed.get(k);
+    if (down) {
+      // Finish any deferred release before reusing the same key.
+      if (old?.up) { clearTimeout(old.timer); old.up(); }
+      if (!old || old.up) pressed.set(k,{since:performance.now()});
+      dispatch();
+    } else if (old && !old.up) {
+      // A network roundtrip may deliver both edges during the same SDL
+      // poll. Give a short tap a frame, without stretching held chords.
+      old.up=()=>{pressed.delete(k);dispatch();};
+      const left=75-(performance.now()-old.since);
+      if (left>0 && location!==1 && location!==2) old.timer=setTimeout(old.up,left);
+      else old.up();
+    }
+  }
+  window.WDStory = {
+    key:physicalKey,
+    volume(percent) {
+      if (!Number.isFinite(percent)) return;
+      level=Math.max(0,Math.min(100,percent))/100;
+      for (const gain of masters.values()) gain.gain.value=level;
+    },
+    // One-shot local pulse. Only the native engine knows the final game
+    // coordinates after viewport scaling and any letterboxing.
+    hover(on) {
+      if (!mounted || fault) return;
+      window.VLFS.registerOverlayFile('/wd-hover.txt',wide((on?++hoverSerial:0)+'\n'));
+    },
+    user(seq) {
+      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<0) return;
+      const fs=window.VLFS;
+      clearTimeout(inputTimer);
+      fs.registerOverlayFile('/wd-last-input.txt',wide(seq+'\n'));
+      fs.registerOverlayFile('/wd-user.txt',wide(seq+'\n'));
+      if(seq) inputTimer=setTimeout(()=>fs.registerOverlayFile('/wd-user.txt',wide('0\n')),600);
+    },
+    async checkpoint(id,load) {
+      if(!mounted||!Number.isSafeInteger(id)||id<=0)return;
+      active=id;
+      if(load) endOpening();
+      try{
+        const fs=window.VLFS;
+        if(load){
+          const r=await fetch('room-'+id,{cache:'no-store'});
+          if(!r.ok)throw Error('No room bookmark');
+          const bytes=expand(new Uint8Array(await r.arrayBuffer()));
+          if(id!==active)return;
+          fs.registerOverlayFile('/wd-room.ksd',bytes);
+        }else fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
+        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?1:0)+'\n'));
+      }catch(e){reply(id,new Uint8Array(0));}
+    },
+    finished(bytes) {
+      const [id,code]=utf16.decode(bytes).trim().split(/\s+/).map(Number);
+      if(!id||id!==active)return;
+      const fs=window.VLFS;
+      try {
+        if(code===1)reply(id,archive(fs._entries.get('/wd-room.ksd')?.data));
+        else if(code!==2)reply(id,new Uint8Array(0));
+        else active=0;
+      }catch(e){reply(id,new Uint8Array(0));}
+      fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
+      fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
+    },
+
+    async mount(fs) {
+      if (mounted) return;
+      const res=await fetch('StorySync.tjs');
+      if (!res.ok) throw Error('Missing StorySync.tjs');
+      let script=await res.text();
+      // ScriptMgnIntf executes patch.tjs before the game. Preserve the
+      // packaged patch byte for byte and run it in the same global context.
+      const fd=fs.open('/patch.tjs',0);
+      if (fd>=0) {
+        let bytes;
+        try { bytes=await fs.read(fd,fs._fds.get(fd).entry.size); }
+        finally { fs.close(fd); }
+        if (bytes.length) {
+          fs.registerOverlayFile('/wd-original.tjs',bytes);
+          script+='\nScripts.execStorage("file://./wd-original.tjs");\n';
+        }
+      }
+      fs.registerOverlayFile('/patch.tjs',wide(script));
+      fs.registerOverlayFile('/wd-choice.txt',wide('0\n-1\n'));
+      fs.registerOverlayFile('/wd-user.txt',wide('0\n'));
+      fs.registerOverlayFile('/wd-hover.txt',wide('0\n'));
+      fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
+      fs.registerOverlayFile('/wd-last-input.txt',wide('0\n'));
+      fs.registerOverlayFile('/wd-advance.txt',wide('0\n0\n'));
+      fs.registerOverlayFile('/wd-opening.txt',wide('0\n'));
+      mounted=true;
+    },
+    skipMovie(line,pos) {
+      if (!mounted || fault || !movie || movie[0]!==line || movie[1]!==pos) return;
+      // Some KAG titles follow the movie with a click-skippable logo sequence.
+      // Arm only the first music-label wait. Never queue a mouse click on the menu.
+      if (opening) {
+        window.VLFS.registerOverlayFile('/wd-opening.txt',wide('1\n'));
+        clearTimeout(introTimer);
+        introTimer=setTimeout(endOpening,4000);
+      }
+      window.wdControl(6,true);
+      setTimeout(()=>window.wdControl(6,false),65);
+    },
+    jump(seq,scene) {
+      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<=0) return;
+      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'));
+    },
+    advance(seq,pages,cautious=false) {
+      if(!mounted||fault||!Number.isSafeInteger(seq)||seq<=0||![1,5].includes(pages))return;
+      if(!canAdvance) {
+        window.wdControl(4,true);
+        setTimeout(()=>window.wdControl(4,false),70);
+        return;
+      }
+      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+pages+'\n'+(cautious?1:0)+'\n'));
+    },
+    pick(index) {
+      if (epoch>0 && Number.isInteger(index) && index>=0 && index<16)
+        window.VLFS.registerOverlayFile('/wd-choice.txt',wide(epoch+'\n'+index+'\n'));
+    },
+    write(bytes) {
+      if(fault)return;
+      const lines=utf16.decode(bytes).replace(/\r/g,'').replace(/\n$/,'').split('\n');
+      if (lines.length<17) return;
+      const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,...items]=lines;
+      if(opening && mode!=='RUN' && mode!=='INTRO') endOpening();
+      movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? [Number(line),Number(pos)] : null;
+      canAdvance=confirm==='1';
+      epoch=mode==='CHOICE'?Number(branch):0;
+      // Compare the rendered TJS character sequence, never canvas pixels.
+      const message=new TextEncoder().encode(dialogue);
+      const rev=++revision;
+      crypto.subtle.digest('SHA-256',message).then(buf=>{
+        if (rev!==revision||fault) return;
+        const hash=Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('');
+        latest=(canAdvance?serial:'-1')+':'+quickId+':'+quickMode+':'+jumpCaps+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t');
+        deliver();
+      });
+    }
+  };
+})();
+
+// SDL's browser backend uses event.code and keyCode. Some CEF builds send an empty code for modifiers.
+window.wdControl = (index,down) => {
+  const keys=[['ArrowUp',38],['ArrowLeft',37],['ArrowDown',40],['ArrowRight',39],['Enter',13],['Control',17],['Escape',27]];
+  const [key,num]=keys[index], code=index===5?'ControlLeft':key;
+  const target=document.getElementById('canvas')||document;
+  const event=new KeyboardEvent(down?'keydown':'keyup',{key,code,location:index===5?1:0,
+    keyCode:num,which:num,ctrlKey:down&&index===5,bubbles:true,cancelable:true});
+  target.dispatchEvent(event);
+};

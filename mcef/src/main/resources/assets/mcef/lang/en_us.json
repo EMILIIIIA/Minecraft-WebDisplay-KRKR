@@ -1,0 +1,19 @@
+{
+  "mcef.startup.skip": "Skip web features",
+  "mcef.startup.once": "Download once",
+  "mcef.startup.retry": "Retry",
+  "mcef.startup.offline": "The local Chromium runtime is missing or damaged. Downloads are disabled. A one-time download keeps this setting.",
+  "mcef.startup.error": "Could not prepare Chromium. Check the network, free disk space and latest.log, then retry.",
+  "mcef.manual.recheck": "Check local file",
+  "mcef.manual.open": "GitHub release",
+  "mcef.manual.copy": "Copy direct link",
+  "mcef.manual.copied": "Windows x64 download link copied",
+  "mcef.manual.folder": "Open folder",
+  "mcef.manual.folder_error": "Cannot open the folder. Check permissions.",
+  "mcef.manual.title": "Manual setup  ·  GitHub  ·  Magnetite CEF %s",
+  "mcef.manual.pick": "Choose the file ending in _windows64_minimal.tar.bz2.",
+  "mcef.manual.place": "Keep the original archive intact in this instance folder",
+  "mcef.manual.local": "Select Check local file to install offline.",
+  "mcef.manual.retry": "Select Retry to check the local file first.",
+  "mcef.manual.restart": "Restart Minecraft or select Retry if the download fails."
+}

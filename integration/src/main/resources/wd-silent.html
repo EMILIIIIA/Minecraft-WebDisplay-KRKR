@@ -1,0 +1,58 @@
+<!doctype html><meta charset="utf-8"><title>fixture</title>
+<div class="bpx-player-container"><div class="bpx-player-video-wrap">
+<video id="player" width="320" height="180" muted playsinline></video>
+</div></div>
+<script>
+// Build a local, silent, seekable WebM with VP8 keyframes from canvas, no network media.
+try {
+    const bytes = n => n>255 ? [...bytes(Math.floor(n/256)), n%256] : [n];
+    const text = s => Array.from(new TextEncoder().encode(s));
+    const size = n => n<127 ? [128+n] : n<16383 ? bytes(16384+n) : bytes(2097152+n);
+    const field = (id,...chunks) => {
+        const data = chunks.flat();
+        return [...bytes(id),...size(data.length),...data];
+    };
+    const u = (id,n) => field(id,bytes(n));
+    const s = (id,value) => field(id,text(value));
+    const ebml = field(0x1a45dfa3,u(0x4286,1),u(0x42f7,1),u(0x42f2,4),u(0x42f3,8),
+        s(0x4282,'webm'),u(0x4287,2),u(0x4285,2));
+    const duration = new DataView(new ArrayBuffer(8));
+    duration.setFloat64(0,60000);
+    const info = field(0x1549a966,u(0x2ad7b1,1000000),s(0x4d80,'WD'),s(0x5741,'WD'),
+        field(0x4489,[...new Uint8Array(duration.buffer)]));
+    const tracks = field(0x1654ae6b,field(0xae,u(0xd7,1),u(0x73c5,1),u(0x83,1),s(0x86,'V_VP8'),
+        u(0x23e383,250000000),field(0xe0,u(0xb0,32),u(0xba,18))));
+    const canvas=document.createElement('canvas');
+    canvas.width=32; canvas.height=18;
+    const ctx=canvas.getContext('2d');
+    const clusters=[];
+    for (let t=0;t<60;t++) {
+        ctx.fillStyle='rgb('+(t*4)+',90,180)';
+        ctx.fillRect(0,0,32,18);
+        const raw=atob(canvas.toDataURL('image/webp').split(',')[1]);
+        const index=raw.indexOf('VP8 ');
+        if (index<0) throw new Error('VP8!');
+        const frame=Array.from(raw.slice(index+8),ch=>ch.charCodeAt(0));
+        const blocks=[0,250,500,750].map(n=>field(0xa3,[129,n>>8,n&255,128],frame));
+        clusters.push(field(0x1f43b675,u(0xe7,1000*t),...blocks));
+    }
+    const blob=new Blob([new Uint8Array([...ebml,...field(0x18538067,info,tracks,...clusters)])],{type:'video/webm'});
+    window.media=document.querySelector('video');
+    if(location.host==='www.youtube.com'){
+        const root=media.parentElement;
+        root.id='movie_player';
+        Object.assign(root,{
+            getPlayerState:()=>media.paused?2:1, getCurrentTime:()=>media.currentTime,
+            getDuration:()=>media.duration, seekTo:t=>media.currentTime=t,
+            getPlaybackRate:()=>media.playbackRate, setPlaybackRate:t=>media.playbackRate=t,
+            playVideo:()=>media.play(), pauseVideo:()=>media.pause()
+        });
+    }
+    media.addEventListener('error',()=>document.title='error/'+media.error.message);
+    media.addEventListener('loadedmetadata',()=>{media.currentTime=__START__;},{once:true});
+    media.src=URL.createObjectURL(blob);
+    setInterval(()=>{
+      if (media.readyState>=2) document.title=['wdmedia',media.currentTime,media.paused,media.playbackRate,media.duration,performance.now()].join('/');
+    },150);
+} catch(e) {document.title='error/'+e.message}
+</script>

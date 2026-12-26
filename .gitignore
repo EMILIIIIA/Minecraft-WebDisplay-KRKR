@@ -1,0 +1,56 @@
+# Eclipse
+bin/
+*.launch
+.settings/
+.metadata/
+.classpath
+.project
+
+# IntelliJ IDEA
+out/
+*.ipr
+*.iws
+*.iml
+.idea/
+
+# Gradle
+build/
+.gradle/
+
+# Runtime directories
+runs/
+run/
+logs/
+
+# Other
+eclipse/
+/_OLD/
+*.log
+
+# WebDisplay-KRKR local dependencies and Minecraft instances
+/libs/
+/mods/
+/config/
+/saves/
+/world/
+/webdisplay-krkr/
+*.xp3
+*.ksd
+*.zip
+!src/main/resources/krkr/assets.zip
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+*.class
+*.draft
+*.tmp
+hs_err_pid*
+crash-reports/
+
+# Machine-local settings
+/.claude/settings.local.json
+local.properties
+.env
+.env.local
+*.jks
+*.keystore
+/src/main/resources/krkr/index.wasm

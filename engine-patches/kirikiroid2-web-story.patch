@@ -1,0 +1,827 @@
+diff --git a/platforms/web/StorySync.tjs b/platforms/web/StorySync.tjs
+new file mode 100644
+--- /dev/null
++++ b/platforms/web/StorySync.tjs
+@@ -0,0 +1,486 @@
++// Kirikiroid2-Web KAG story adapter. Loaded by ScriptMgnIntf
++// through its patch.tjs hook in the virtual filesystem, before startup.tjs.
++global.wdStoryLast = "";
++global.wdStoryBranch = 0;
++global.wdStoryIdle = 0;
++global.wdStoryActive = 0;
++global.wdStoryApplied = 0;
++global.wdStoryField = function(value) {
++    return (""+value).split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
++};
++global.wdStoryDialogue = function(k) {
++    // KAGEnv can run an entire chapter inside a single [envplay] tag.
++    // Read only semantic redraw operations. Object handles vary by process.
++    var seq = k.current.redrawTextStates, text = "";
++    for (var i=0; i<seq.count && i<4096; i++) {
++        var op = [];
++        op.assign(seq[i]);
++        if (op[0]=="clear") text="";
++        if (op[0]=="processName" || op[0]=="processCh") text+=op[1];
++    }
++    return wdStoryField(text);
++};
++// The mailbox is populated by the local engine port. Neither the path nor
++// executable script can be supplied in a room command.
++global.wdRoomSerial=0;
++global.wdRoomTick=function(k,mode) {
++    if (mode!="WAIT" && mode!="CHOICE" && mode!="INTRO" && mode!="STOP") return 0;
++    var cmd=[];
++    cmd.load("file://./wd-room.txt");
++    if (cmd.count<2) return 0;
++    var serial=int(cmd[0]),load=int(cmd[1]);
++    if (serial<=0 || serial==global.wdRoomSerial) return 0;
++    if (load && mode!="INTRO" && mode!="STOP") return 0;
++    if (!load && mode!="WAIT" && mode!="CHOICE") return 0;
++    global.wdRoomSerial=serial;
++    var result=0;
++    try {
++        if (load) {
++            wdResetBatch();
++            k.loadBookMarkFromFile("file://./wd-room.ksd");
++            global.wdStoryLast="";
++            result=2;
++        } else {
++            k.saveBookMarkToFile("file://./wd-room.ksd");
++            result=1;
++        }
++    } catch(e) { result=0; }
++    var reply=[serial,result];
++    reply.save("file://./wd-room-status.txt");
++    return 1;
++};
++// One ordered input can request a small, bounded number of native KAG pages.
++// Never carry a page request across a selection, a stop or a title transition.
++// Skip only KAGEnv movie layers while advancing pages. Retain other
++// operations in a mixed batch, including sound and script state.
++global.wdMovieNames=[];
++global.wdMovieFilter=function(a){
++    if (typeof a.tagname!="String" || a.tagname!="envupdate" || typeof a.update!="Object")return a;
++    var items=a.update;
++    if (!(items instanceof "Array"))return a;
++    var names=global.wdMovieNames;
++    if (global.wdFast) {
++        for(var i=0;i<items.count;i++) {
++            var u=items[i];
++            if (typeof u=="Object" && typeof u["class"]=="String" && u["class"]=="movie" && typeof u.name=="String" && u.name!="" && names.find(u.name)<0)
++                names.add(u.name);
++        }
++    }
++    if(!names.count)return a;
++    var keep=[];
++    for(var i=0;i<items.count;i++) {
++        var u=items[i];
++        if(typeof u=="Object"){
++            if((typeof u["new"]=="String" && names.find(u["new"])>=0) || (typeof u.name=="String" && names.find(u.name)>=0)) continue;
++            var n=typeof u.del=="String"?names.find(u.del):-1;
++            if(n>=0){names.erase(n);continue;}
++        }
++        keep.add(u);
++    }
++    if (keep.count==items.count)return a;
++    var copy=%[],attrs=[];attrs.assign(a);
++    for(var n=0;n<attrs.count;n+=2)copy[attrs[n]]=attrs[n+1];
++    copy.update=keep;
++
++    return copy;
++};
++// Capture the original handler per conductor. Replacing the conductor during
++// a transition must never redirect a callback on the old one to the new one.
++global.wdTagFilter=function(a){
++    if(global.wdSeeking && global.wdMovieOwner===this.owner)try{wdSeeMovie(a.tagname);}catch(e){}
++    if(!(global.wdMovieOwner===this.owner) || (!global.wdFast && !global.wdMovieNames.count))
++        return this.saved(...);
++    var tag=a;
++    try{tag=global.wdMovieFilter(a);}catch(e){global.wdMovieNames=[];}
++    return this.saved(tag);
++};
++global.wdEnsureMovies=function(c){
++    if(global.wdMovieOwner===c || typeof c.onTag!="Object")return;
++    global.wdMovieNames=[];
++    var context=%["owner"=>c,"saved"=>(c.onTag incontextof c)];
++    c.onTag=global.wdTagFilter incontextof context;
++    global.wdMovieOwner=c;
++};
++global.wdMovieOwner=void;
++global.wdControlSerial=0;
++global.wdPages=0;
++global.wdFast=false;
++global.wdHold=0;
++global.wdReveal=false;
++global.wdCautious=false;
++global.wdLastPage="";
++global.wdSamePage=0;
++global.wdResetBatch=function(){
++    global.wdFast=false;
++    global.wdPages=0;
++    global.wdHold=0;
++    global.wdReveal=false;
++    global.wdCautious=false;
++    global.wdLastPage="";
++    global.wdSamePage=0;
++};
++global.wdModal=function(k){
++    return (typeof k.inSystemMenu=="Integer" && k.inSystemMenu)
++        || (typeof k.transShowing=="Integer" && k.transShowing)
++        || (typeof k.panelModal=="Integer" && k.panelModal);
++};
++// Only advance at a real KAG page boundary. In particular, do not force
++// skipMode from inside onPrimaryClickByKey: a page can start a transition,
++// release a layer or change conductors before that call returns.
++global.wdAdvance=function(k,c,mode,dialogue) {
++    if(mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || mode=="PAUSE" || mode=="INTRO"){
++        wdResetBatch();
++        // An advance can arrive between the WAIT report and the next timer.
++        // Acknowledge it here, without applying it to the page after a choice.
++        var pending=[];
++        pending.load("file://./wd-advance.txt");
++        if(pending.count>=2 && int(pending[0])>global.wdControlSerial)
++            global.wdControlSerial=int(pending[0]);
++        return 0;
++    }
++    if(mode!="WAIT")global.wdLastPage="";
++    if(global.wdHold>0) {
++        global.wdHold--;
++        return 1;
++    }
++    if(mode!="WAIT" || k.skipMode || k.autoMode){
++        // Let the VM reveal text via its own handler. Never accelerate an
++        // animation, media callback, script wait, or modal dialog this way.
++        if(mode=="TEXT" && global.wdFast && global.wdReveal && !k.skipMode && !k.autoMode){
++            global.wdReveal=false;
++            try{
++                if(!k.selectShowing && !k.clickWaiting && !wdModal(k) && typeof k.skipToPage=="Object")
++                    k.skipToPage();
++            }catch(e){}
++        }
++        return 0;
++    }
++    if(!global.wdPages) {
++        wdResetBatch();
++        var cmd=[];
++        cmd.load("file://./wd-advance.txt");
++        if(cmd.count<2 || int(cmd[0])<=global.wdControlSerial)return 0;
++        global.wdControlSerial=int(cmd[0]);
++        var count=int(cmd[1]);
++        if(count==-1 || count==-2){
++            // Consume a one-shot room command even if the menu closed.
++            if(!wdModal(k) && (global.wdJumpCaps & -count)){
++                if(count==-2)k.skipToStop(true,,,true);
++                else k.skipToStop(true);
++                return 1;
++            }
++            return 0;
++        }
++        global.wdPages=count;
++        global.wdCautious=cmd.count>=3 && int(cmd[2])==1;
++        global.wdFast=global.wdPages>1 || global.wdCautious;
++        if(global.wdPages<1 || global.wdPages>5){wdResetBatch();return 0;}
++    }
++    // A timer can still observe the previous click wait while an asynchronous
++    // layer is being disposed. Never send a second click to that same wait.
++    var page=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,dialogue].join("\t");
++    if(wdModal(k) || page==global.wdLastPage){
++        if(++global.wdSamePage<12)return 1;
++        wdResetBatch();
++        return 0;
++    }
++    global.wdSamePage=0;
++    global.wdLastPage=page;
++    if(global.wdFast){try{wdEnsureMovies(c);}catch(e){}}
++    global.wdPages--;
++    global.wdHold=global.wdCautious ? 4 : (global.wdFast ? 2 : 1);
++    global.wdReveal=global.wdFast && !global.wdCautious;
++    try { k.onPrimaryClickByKey(); }
++    catch(e) { wdResetBatch(); }
++    global.wdStoryLast="";
++    return 1;
++};
++// A movie skip can also cover the short pre-title animation. Resolve the
++// primary action here, on the VM's timer, and never against screen coordinates.
++global.wdOpening=true;
++global.wdOpeningTick=function(k,c,mode){
++    if(!global.wdOpening)return false;
++    if(mode!="RUN" && mode!="INTRO"){global.wdOpening=false;return false;}
++    if(mode!="INTRO" || c.lastTagName!="wbl" || k.autoMode || k.skipMode)return false;
++    var cmd=[];
++    cmd.load("file://./wd-opening.txt");
++    if(!cmd.count || int(cmd[0])!=1)return false;
++    global.wdOpening=false;
++    if(typeof k.onPrimaryClickByKey=="Object"){
++        k.onPrimaryClickByKey();
++        return true;
++    }
++    return false;
++};
++// KAG's stop command carries its own target. In KAGEnv the first
++// argument requests a jump, and the fourth asks for the scene boundary.
++// Preserve the original receiver, arguments, confirmation and stop logic.
++global.wdSeeking=false;
++global.wdCrossMovie=false;
++global.wdSeekTicks=0;
++global.wdSeekInput=0;
++global.wdSeeMovie=function(tag){
++    if(tag=="sysmovie" || tag=="movie" || tag=="playvideo" || tag=="wm")global.wdCrossMovie=true;
++};
++global.wdLastInput=function(){
++    var a=[];a.load("file://./wd-last-input.txt");
++    return a.count?int(a[0]):0;
++};
++// Some KAG games end stop-mode for the opening video. Resume the
++// choice search once at the following idle dialogue. Never cross a
++// vote, intercept manual input or turn a scene jump into a choice jump.
++global.wdSeekTick=function(k,c,mode){
++    if(!global.wdSeeking)return false;
++    if(mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || k.selectShowing ||
++       k.autoMode || ++global.wdSeekTicks>1800 || !(global.wdMenuOwner===k) ||
++       wdLastInput()!=global.wdSeekInput){
++        global.wdSeeking=false;
++        return false;
++    }
++    wdSeeMovie(c.lastTagName);
++    if(k.skipMode || mode!="WAIT")return false;
++    global.wdSeeking=false;
++    if(!global.wdCrossMovie || wdModal(k))return false;
++    k.skipToStop(true);
++    global.wdSeeking=false;
++    return true;
++};
++global.wdJumpOwner=void;
++global.wdJumpCaps=0;
++global.wdEndJump=function(){
++    var k=global.wdJumpOwner;
++    global.wdJumpOwner=void;
++    if(typeof k=="Object")try{k._allskip=false;}catch(e){}
++};
++global.wdJumpTick=function(k){
++    if(typeof global.wdJumpOwner!="Object")return;
++    try{
++        if(global.wdJumpOwner===k && k.skipMode && !k.selectShowing)return;
++    }catch(e){}
++    wdEndJump();
++};
++global.wdNativeStop=function(jump,b,c,scene){
++    var k=global.kag;
++    if(jump && k===this.owner && !k.selectShowing && !k.skipMode && !k.autoMode &&
++       (global.wdJumpCaps & (scene?2:1))){
++        global.wdSeeking=!scene;
++        global.wdCrossMovie=false;
++        global.wdSeekTicks=0;
++        if(global.wdSeeking)try{
++            global.wdSeekInput=wdLastInput();
++            wdEnsureMovies(k.mainConductor);
++        }catch(e){global.wdSeeking=false;}
++        // Only the active stop operation may pass unread text. Never use
++        // the persisted preference setter or modify read-label history.
++        if(typeof k._allskip=="Integer" && !k._allskip){
++            global.wdJumpOwner=k;
++            k._allskip=true;
++        }
++    }
++    try{
++        var result=this.saved(...);
++        wdJumpTick(k);
++        return result;
++    }catch(e){global.wdSeeking=false;wdEndJump();throw e;}
++};
++global.wdBindStop=function(k){
++    global.wdJumpCaps=0;
++    try{
++        if(typeof k.skipToStop!="Object" || !(k.skipToStop instanceof "Function"))return;
++        if(typeof k.goNextMenuItem=="Object")global.wdJumpCaps|=1;
++        if(typeof k.goNextScnMenuItem=="Object")global.wdJumpCaps|=2;
++        if(!global.wdJumpCaps)return;
++        var ctx=%["saved"=>(k.skipToStop incontextof k),"owner"=>k];
++        k.skipToStop=global.wdNativeStop incontextof ctx;
++    }catch(e){global.wdJumpCaps=0;}
++};
++global.wdButtons=function(k){
++    // The on-screen buttons can be disabled separately from the menu.
++    // Touch only the native command layers, never proxy or choice layers.
++    if(typeof k.QuickMenu!="Object" || !k.QuickMenu.enabled)return;
++    var items=k.QuickMenu.children;
++    for(var i=0;i<items.count;i++){
++        var b=items[i];
++        if(b.enabled)continue;
++        var n=b.name;
++        if(n!="next" && n!="nextscn" && n!="skip" && n!="auto")continue;
++        if(typeof b.onExecute!="Object")continue;
++        if((n=="next" && (global.wdJumpCaps & 1)) || (n=="nextscn" && (global.wdJumpCaps & 2))
++           || (n=="skip" && global.wdCanSkip) || (n=="auto" && global.wdCanAuto))b.enabled=true;
++    }
++};
++// A real, ordered click can invoke a KAG shortcut through a menu, a
++// quick-menu action or an input binding. Use the room's clock for it.
++// Other script calls keep their original parameters and receiver.
++global.wdQuickSequence=0;
++global.wdQuickCommand=0;
++global.wdMenuOwner=void;
++global.wdQuickHook=function(){
++    try{
++        var k=global.kag;
++        if(global.wdMenuOwner===k && !k.selectShowing && !global.wdInPoll && !wdModal(k)){
++            var cmd=[];
++            cmd.load("file://./wd-user.txt");
++            if(cmd.count && int(cmd[0])>0){
++                global.wdQuickSequence=int(cmd[0]);
++                global.wdQuickCommand=this.action;
++                global.wdStoryLast="";
++                return true;
++            }
++        }
++    }catch(e){}
++    return this.saved(...);
++};
++global.wdBindShortcut=function(o,name,action){
++    try{
++        if(typeof o[name]!="Object")return false;
++        var fn=o[name];
++        if(!(fn instanceof "Function"))return false;
++        // A global plugin function may already be bound to its action object.
++        var ctx=%["saved"=>(o===global ? fn : (fn incontextof o)),"action"=>action];
++        o[name]=global.wdQuickHook incontextof ctx;
++        return true;
++    }catch(e){return false;}
++};
++global.wdBoundSkip=false;
++global.wdBoundAuto=false;
++global.wdCanSkip=false;
++global.wdCanAuto=false;
++global.wdRegisterShortcuts=function(k){
++    if(!(global.wdMenuOwner===k)){
++        global.wdMenuOwner=k;
++        wdBindStop(k);
++        global.wdCanSkip=wdBindShortcut(k,"skipToNextStopByKey",1);
++        if(wdBindShortcut(k,"onSkipToNextStopMenuItemClick",1))global.wdCanSkip=true;
++        global.wdCanAuto=wdBindShortcut(k,"switchAutoModeByKey",3);
++        if(wdBindShortcut(k,"onAutoModeMenuItemClick",3))global.wdCanAuto=true;
++    }
++    // Plugins can define these actions after the first dialogue.
++    if(!global.wdBoundSkip)global.wdBoundSkip=wdBindShortcut(global,"skipmodeAction",1);
++    if(!global.wdBoundAuto)global.wdBoundAuto=wdBindShortcut(global,"automodeAction",3);
++    if(global.wdPages || k.skipMode || k.autoMode || wdModal(k))return;
++    // Enable only the controls with a shared replacement at a normal wait.
++    // Preserve read history, skip preferences and script-defined modal locks.
++    if(global.wdBoundSkip){
++        try{if(typeof k.canFastSkip=="Integer" && !k.canFastSkip)k.canFastSkip=true;}catch(e){}
++        try{if(!k.skipModeMenuItem.enabled)k.skipModeMenuItem.enabled=true;}catch(e){}
++    }
++    if(global.wdCanSkip){
++        try{if(typeof k.nextSkipEnabled=="Integer" && !k.nextSkipEnabled)k.nextSkipEnabled=true;}catch(e){}
++        try{if(!k.skipToNextStopMenuItem.enabled)k.skipToNextStopMenuItem.enabled=true;}catch(e){}
++    }
++    try{if((global.wdJumpCaps & 1) && !k.goNextMenuItem.enabled)k.goNextMenuItem.enabled=true;}catch(e){}
++    try{if((global.wdJumpCaps & 2) && !k.goNextScnMenuItem.enabled)k.goNextScnMenuItem.enabled=true;}catch(e){}
++    try{wdButtons(k);}catch(e){}
++    if(global.wdCanAuto || global.wdBoundAuto){
++        try{if(!k.autoModeMenuItem.enabled)k.autoModeMenuItem.enabled=true;}catch(e){}
++    }
++};
++// Some browser / SDL builds merge identical positions. At an idle dialogue
++// or menu refresh the game's own mouse-move handler at its current native
++// coordinates. Never invent a click, modify the cursor or start a game timer.
++global.wdHoverSerial=0;
++global.wdHoverPoll=0;
++global.wdHoverTick=function(k,mode){
++    if(++global.wdHoverPoll<3)return;
++    global.wdHoverPoll=0;
++    var request=[];
++    request.load("file://./wd-hover.txt");
++    if(!request.count || int(request[0])<=global.wdHoverSerial)return;
++    global.wdHoverSerial=int(request[0]);
++    if(mode!="WAIT" && mode!="STOP" && mode!="PAUSE")return;
++    if(global.wdFast || k.selectShowing || k.skipMode || k.autoMode || wdModal(k))return;
++    if(typeof k.onMouseMove!="Object" || !(k.onMouseMove instanceof "Function"))return;
++    if(typeof k.primaryCursorX!="Integer" || typeof k.primaryCursorY!="Integer")return;
++    var x=k.primaryCursorX,y=k.primaryCursorY;
++    if(x<0 || y<0 || x>=k.primaryLayer.width || y>=k.primaryLayer.height)return;
++    k.onMouseMove(x,y,0);
++};
++global.wdStoryOnce = function() {
++    try {
++        var k=global.kag, c=k.mainConductor;
++        if (c.curStorage=="") return;
++        var mode="RUN", dialogue="", choices=[], chart="";
++        try { chart=wdStoryField(global.f.currentChartPos); } catch(e) {}
++        if (!k.selectShowing) global.wdStoryActive=0;
++        if (k.selectShowing) {
++            var layer=k.selectLayer, buttons=layer.selects;
++            mode="BLOCK";
++            if (layer.visible && layer.enabled && buttons.count>0 && buttons.count<=16) {
++                for (var i=0; i<buttons.count; i++) {
++                    var b=buttons[i];
++                    if (!b.enabled || !b.visible) { choices=[]; break; }
++                    choices.add(wdStoryField(b.message));
++                    choices.add(wdStoryField(b.storage));
++                    choices.add(wdStoryField(b.target));
++                }
++                if (choices.count==buttons.count*3) {
++                    if (!global.wdStoryActive) {
++                        global.wdStoryActive=1;
++                        global.wdStoryBranch++;
++                    }
++                    // Only a pair of integers is accepted. The button object and
++                    // callback come from this VM's own currently visible select layer.
++                    if (global.wdStoryApplied!=global.wdStoryBranch) {
++                        var cmd=[];
++                        cmd.load("file://./wd-choice.txt");
++                        if (cmd.count>=2 && int(cmd[0])==global.wdStoryBranch) {
++                            var index=int(cmd[1]);
++                            if (index>=0 && index<buttons.count) {
++                                global.wdStoryApplied=global.wdStoryBranch;
++                                layer.onButtonClick(buttons[index]);
++                                return;
++                            }
++                        }
++                    }
++                    mode="CHOICE";
++                }
++            }
++        } else if (k.clickWaiting) {
++            mode="WAIT";
++            try { dialogue=wdStoryDialogue(k); } catch (e) {}
++        } else if (c.status==0 && c.lastTagName=="s") mode="STOP";
++        else if (c.status==0 && !k.skipMode && !k.autoMode) mode="PAUSE";
++        else if (!k.skipMode && (c.lastTagName=="sysvoice" || c.lastTagName=="wbl")) mode="INTRO";
++        else if (c.lastTagName=="ch" && !k.skipMode) mode="TEXT";
++        wdJumpTick(k);
++        if(mode=="WAIT"){try{wdRegisterShortcuts(k);}catch(e){}}
++        try{if(wdSeekTick(k,c,mode))return;}catch(e){global.wdSeeking=false;}
++        if (wdRoomTick(k,mode)) return;
++        try { if(wdOpeningTick(k,c,mode))return; } catch(e) { global.wdOpening=false; }
++        if (wdAdvance(k,c,mode,dialogue)) {
++            // A synchronous callback may already have replaced the scene.
++            // Never dereference the previous conductor after that handoff.
++            if(!(global.kag===k) || !(k.mainConductor===c)){
++                wdResetBatch();
++                return;
++            }
++            mode="RUN";
++        }
++        var data=[wdStoryField(c.curStorage),wdStoryField(c.curLabel),c.curLine,c.curPos,
++                  c.callStackDepth,mode,wdStoryField(c.lastTagName),int(k.autoMode),int(k.skipMode),dialogue,chart,global.wdStoryBranch,
++                  int(typeof k.onPrimaryClickByKey=="Object"),global.wdControlSerial,
++                  global.wdQuickSequence,global.wdQuickCommand,global.wdJumpCaps];
++        for (var j=0; j<choices.count; j++) data.add(choices[j]);
++        var key=data.join("\t");
++        // Repeat a static state locally every ~2s. A Java render tick
++        // alone cannot tell whether the KAG timer is still alive.
++        if (key!=global.wdStoryLast || ++global.wdStoryIdle>=32) {
++            global.wdStoryIdle=0;
++            data.save("file://./wd-story.txt");
++            global.wdStoryLast=key;
++        }
++        try{wdHoverTick(k,mode);}catch(e){}
++    } catch(e) {
++        // kag and its layers are created/destroyed by the game script.
++    }
++};
++global.wdInPoll=false;
++global.wdStoryPoll = new Timer(function(){
++    if(global.wdInPoll)return;
++    global.wdInPoll=true;
++    try{wdStoryOnce();}catch(e){}
++    global.wdInPoll=false;
++}, "");
++global.wdStoryPoll.interval=60;
++global.wdStoryPoll.enabled=true;
+diff --git a/platforms/web/story-sync.js b/platforms/web/story-sync.js
+new file mode 100644
+--- /dev/null
++++ b/platforms/web/story-sync.js
+@@ -0,0 +1,301 @@
++// Kirikiroid2-Web local story port. Commands use fixed numeric parameters.
++// Game script and dialogue stay in this VM.
++(() => {
++  'use strict';
++  // Install before the SDL and OpenAL contexts are created. Preserve the game's
++  // own mixer levels by routing just the final connection through a master gain.
++  const masters = new Map();
++  let level = Math.max(0,Math.min(100,Number(new URL(location.href).searchParams.get('wdVolume') ?? 100))) / 100;
++  if (!Number.isFinite(level)) level=1;
++  if (window.AudioNode && window.AudioDestinationNode) {
++    const proto=AudioNode.prototype, link=proto.connect, unlink=proto.disconnect;
++    proto.connect=function(dest,...ports) {
++      if (!(dest instanceof AudioDestinationNode) || dest.context!==this.context) return link.call(this,dest,...ports);
++      let master=masters.get(dest);
++      if (!master) {
++        master=this.context.createGain();
++        master.gain.value=level;
++        link.call(master,dest);
++        masters.set(dest,master);
++        this.context.addEventListener('statechange',()=>{
++          if (dest.context.state==='closed') masters.delete(dest);
++        });
++      }
++      link.call(this,master,...ports);
++      return dest;
++    };
++    proto.disconnect=function(...args) {
++      if (args.length && masters.has(args[0])) args[0]=masters.get(args[0]);
++      return unlink.apply(this,args);
++    };
++  }
++  const utf16 = new TextDecoder('utf-16le');
++  function wide(str) {
++    const a = new Uint16Array(str.length + 1);
++    a[0] = 0xfeff;
++    for (let i=0; i<str.length; ++i) a[i+1]=str.charCodeAt(i);
++    return new Uint8Array(a.buffer);
++  }
++  let epoch=0, mounted=false, latest=null, busy=false, revision=0;
++  async function deliver() {
++    if (busy) return;
++    busy=true;
++    try {
++      while (latest) {
++        const body=latest;
++        const res=await fetch('state',{method:'POST',body,cache:'no-store'});
++        if (!res.ok) throw Error('Story port '+res.status);
++        if (latest===body) latest=null;
++      }
++    } catch (e) {
++      if (latest) setTimeout(deliver,500);
++    } finally { busy=false; }
++  }
++  // Only the serialized game data crosses the room boundary. A KAGEnv
++  // bookmark needs its BMP wrapper, so recreate blank pixels locally.
++  function archive(bytes) {
++    if (!bytes || bytes.length<56) throw Error('Missing room bookmark');
++    const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
++    const off=v.getUint32(2,true), w=v.getUint32(18,true), h=v.getUint32(22,true);
++    if (v.getUint16(0,true)!==0x4d42||v.getUint16(28,true)!==24||
++        w<1||h<1||w>2048||h>2048||off!==54+((w*3+3)&~3)*h||
++        off>=bytes.length||bytes.length-off>1048572) throw Error('Unknown KAG bookmark');
++    const data=new Uint8Array(4+bytes.length-off);
++    const meta=new DataView(data.buffer);
++    meta.setUint16(0,w,true);meta.setUint16(2,h,true);
++    data.set(bytes.subarray(off),4);
++    return data;
++  }
++  function expand(bytes) {
++    if (bytes.length<6||bytes.length>1048576) throw Error('Invalid bookmark length');
++    const meta=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
++    const w=meta.getUint16(0,true),h=meta.getUint16(2,true);
++    if(w<1||h<1||w>2048||h>2048) throw Error('Invalid bookmark dimensions');
++    const off=54+((w*3+3)&~3)*h;
++    const raw=new Uint8Array(off+bytes.length-4),v=new DataView(raw.buffer);
++    v.setUint16(0,0x4d42,true);v.setUint32(2,off,true);v.setUint32(10,54,true);
++    v.setUint32(14,40,true);v.setUint32(18,w,true);v.setUint32(22,h,true);
++    v.setUint16(26,1,true);v.setUint16(28,24,true);
++    raw.set(bytes.subarray(4),off);
++    return raw;
++  }
++  let hoverSerial=0;
++  let active=0, canAdvance=false, movie=null, opening=true, introTimer=0, inputTimer=0;
++  function endOpening() {
++    opening=false;
++    clearTimeout(introTimer);
++    if (mounted) window.VLFS.registerOverlayFile('/wd-opening.txt',wide('0\n'));
++  }
++  function reply(id,body) {
++    if(id!==active)return;
++    active=0;
++    fetch('room-'+id,{method:'POST',body,cache:'no-store'}).catch(()=>{});
++  }
++  // A trapped WASM instance can no longer produce truthful heartbeats.
++  let fault=false;
++  function reportTrap(error) {
++    if(!mounted||fault||!(error instanceof WebAssembly.RuntimeError))return;
++    fault=true;
++    // Keep only the trap kind and numeric frames. A full stack would also
++    // contain the local player URL and potentially user-provided paths.
++    const kind=/table index is out of bounds/i.test(error.message)?'table':
++        /unreachable/i.test(error.message)?'unreachable':'other';
++    const frames=Array.from(String(error.stack||'').matchAll(/wasm-function\[(\d{1,8})\]:(0x[\da-f]{1,12})/ig),
++        m=>m[1]+'@'+m[2]).slice(0,8);
++    latest='TRAP:'+kind+':'+frames.join(',');
++    deliver();
++  }
++  window.addEventListener('error',ev=>reportTrap(ev.error));
++  window.addEventListener('unhandledrejection',ev=>reportTrap(ev.reason));
++  // CEF can deliver GLFW input with an empty DOM code. SDL uses the
++  // physical code for its key-state table, independently of text input.
++  const special={
++    32:['Space',32,' '],39:['Quote',222,"'"],44:['Comma',188,','],45:['Minus',189,'-'],
++    46:['Period',190,'.'],47:['Slash',191,'/'],59:['Semicolon',186,';'],61:['Equal',187,'='],
++    91:['BracketLeft',219,'['],92:['Backslash',220,'\\'],93:['BracketRight',221,']'],96:['Backquote',192,'`'],
++    161:['IntlBackslash',226],162:['IntlRo',226],
++    256:['Escape',27],257:['Enter',13],258:['Tab',9],259:['Backspace',8],260:['Insert',45],
++    261:['Delete',46],262:['ArrowRight',39],263:['ArrowLeft',37],264:['ArrowDown',40],265:['ArrowUp',38],
++    266:['PageUp',33],267:['PageDown',34],268:['Home',36],269:['End',35],280:['CapsLock',20],
++    281:['ScrollLock',145],282:['NumLock',144],283:['PrintScreen',44],284:['Pause',19],
++    330:['NumpadDecimal',110,'.'],331:['NumpadDivide',111,'/'],332:['NumpadMultiply',106,'*'],
++    333:['NumpadSubtract',109,'-'],334:['NumpadAdd',107,'+'],335:['NumpadEnter',13,'Enter'],
++    336:['NumpadEqual',187,'='],348:['ContextMenu',93]
++  };
++  function keyInfo(k) {
++    if (k>=65 && k<=90) return ['Key'+String.fromCharCode(k),k,String.fromCharCode(k+32)];
++    if (k>=48 && k<=57) return ['Digit'+(k-48),k,String(k-48)];
++    if (k>=290 && k<=314) return ['F'+(k-289),112+k-290];
++    if (k>=320 && k<=329) return ['Numpad'+(k-320),96+k-320,String(k-320)];
++    if (k>=340 && k<=347) {
++      const i=(k-340)%4, key=['Shift','Control','Alt','Meta'][i];
++      return [key+(k>=344?'Right':'Left'),[16,17,18,k>=344?92:91][i],key];
++    }
++    return special[k];
++  }
++  const pressed=new Map();
++  function physicalKey(k,down,mods,repeat) {
++    const info=keyInfo(k);
++    if (!info) return;
++    const [code,num,key=code]=info;
++    const location=k>=320&&k<=336?3:k>=340&&k<=347?(k>=344?2:1):0;
++    const dispatch=()=> {
++      const event=new KeyboardEvent(down?'keydown':'keyup',{
++        key:(mods&1)&&k>=65&&k<=90?key.toUpperCase():key,code,location,keyCode:num,which:num,
++        repeat:down&&repeat,shiftKey:!!(mods&1),ctrlKey:!!(mods&2),altKey:!!(mods&4),
++        metaKey:!!(mods&8),bubbles:true,cancelable:true
++      });
++      (document.getElementById('canvas')||document).dispatchEvent(event);
++    };
++    const old=pressed.get(k);
++    if (down) {
++      // Finish any deferred release before reusing the same key.
++      if (old?.up) { clearTimeout(old.timer); old.up(); }
++      if (!old || old.up) pressed.set(k,{since:performance.now()});
++      dispatch();
++    } else if (old && !old.up) {
++      // A network roundtrip may deliver both edges during the same SDL
++      // poll. Give a short tap a frame, without stretching held chords.
++      old.up=()=>{pressed.delete(k);dispatch();};
++      const left=75-(performance.now()-old.since);
++      if (left>0 && location!==1 && location!==2) old.timer=setTimeout(old.up,left);
++      else old.up();
++    }
++  }
++  window.WDStory = {
++    key:physicalKey,
++    volume(percent) {
++      if (!Number.isFinite(percent)) return;
++      level=Math.max(0,Math.min(100,percent))/100;
++      for (const gain of masters.values()) gain.gain.value=level;
++    },
++    // One-shot local pulse. Only the native engine knows the final game
++    // coordinates after viewport scaling and any letterboxing.
++    hover(on) {
++      if (!mounted || fault) return;
++      window.VLFS.registerOverlayFile('/wd-hover.txt',wide((on?++hoverSerial:0)+'\n'));
++    },
++    user(seq) {
++      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<0) return;
++      const fs=window.VLFS;
++      clearTimeout(inputTimer);
++      fs.registerOverlayFile('/wd-last-input.txt',wide(seq+'\n'));
++      fs.registerOverlayFile('/wd-user.txt',wide(seq+'\n'));
++      if(seq) inputTimer=setTimeout(()=>fs.registerOverlayFile('/wd-user.txt',wide('0\n')),600);
++    },
++    async checkpoint(id,load) {
++      if(!mounted||!Number.isSafeInteger(id)||id<=0)return;
++      active=id;
++      if(load) endOpening();
++      try{
++        const fs=window.VLFS;
++        if(load){
++          const r=await fetch('room-'+id,{cache:'no-store'});
++          if(!r.ok)throw Error('No room bookmark');
++          const bytes=expand(new Uint8Array(await r.arrayBuffer()));
++          if(id!==active)return;
++          fs.registerOverlayFile('/wd-room.ksd',bytes);
++        }else fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
++        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?1:0)+'\n'));
++      }catch(e){reply(id,new Uint8Array(0));}
++    },
++    finished(bytes) {
++      const [id,code]=utf16.decode(bytes).trim().split(/\s+/).map(Number);
++      if(!id||id!==active)return;
++      const fs=window.VLFS;
++      try {
++        if(code===1)reply(id,archive(fs._entries.get('/wd-room.ksd')?.data));
++        else if(code!==2)reply(id,new Uint8Array(0));
++        else active=0;
++      }catch(e){reply(id,new Uint8Array(0));}
++      fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
++      fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
++    },
++
++    async mount(fs) {
++      if (mounted) return;
++      const res=await fetch('StorySync.tjs');
++      if (!res.ok) throw Error('Missing StorySync.tjs');
++      let script=await res.text();
++      // ScriptMgnIntf executes patch.tjs before the game. Preserve the
++      // packaged patch byte for byte and run it in the same global context.
++      const fd=fs.open('/patch.tjs',0);
++      if (fd>=0) {
++        let bytes;
++        try { bytes=await fs.read(fd,fs._fds.get(fd).entry.size); }
++        finally { fs.close(fd); }
++        if (bytes.length) {
++          fs.registerOverlayFile('/wd-original.tjs',bytes);
++          script+='\nScripts.execStorage("file://./wd-original.tjs");\n';
++        }
++      }
++      fs.registerOverlayFile('/patch.tjs',wide(script));
++      fs.registerOverlayFile('/wd-choice.txt',wide('0\n-1\n'));
++      fs.registerOverlayFile('/wd-user.txt',wide('0\n'));
++      fs.registerOverlayFile('/wd-hover.txt',wide('0\n'));
++      fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
++      fs.registerOverlayFile('/wd-last-input.txt',wide('0\n'));
++      fs.registerOverlayFile('/wd-advance.txt',wide('0\n0\n'));
++      fs.registerOverlayFile('/wd-opening.txt',wide('0\n'));
++      mounted=true;
++    },
++    skipMovie(line,pos) {
++      if (!mounted || fault || !movie || movie[0]!==line || movie[1]!==pos) return;
++      // Some KAG titles follow the movie with a click-skippable logo sequence.
++      // Arm only the first music-label wait. Never queue a mouse click on the menu.
++      if (opening) {
++        window.VLFS.registerOverlayFile('/wd-opening.txt',wide('1\n'));
++        clearTimeout(introTimer);
++        introTimer=setTimeout(endOpening,4000);
++      }
++      window.wdControl(6,true);
++      setTimeout(()=>window.wdControl(6,false),65);
++    },
++    jump(seq,scene) {
++      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<=0) return;
++      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'));
++    },
++    advance(seq,pages,cautious=false) {
++      if(!mounted||fault||!Number.isSafeInteger(seq)||seq<=0||![1,5].includes(pages))return;
++      if(!canAdvance) {
++        window.wdControl(4,true);
++        setTimeout(()=>window.wdControl(4,false),70);
++        return;
++      }
++      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+pages+'\n'+(cautious?1:0)+'\n'));
++    },
++    pick(index) {
++      if (epoch>0 && Number.isInteger(index) && index>=0 && index<16)
++        window.VLFS.registerOverlayFile('/wd-choice.txt',wide(epoch+'\n'+index+'\n'));
++    },
++    write(bytes) {
++      if(fault)return;
++      const lines=utf16.decode(bytes).replace(/\r/g,'').replace(/\n$/,'').split('\n');
++      if (lines.length<17) return;
++      const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,...items]=lines;
++      if(opening && mode!=='RUN' && mode!=='INTRO') endOpening();
++      movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? [Number(line),Number(pos)] : null;
++      canAdvance=confirm==='1';
++      epoch=mode==='CHOICE'?Number(branch):0;
++      // Compare the rendered TJS character sequence, never canvas pixels.
++      const message=new TextEncoder().encode(dialogue);
++      const rev=++revision;
++      crypto.subtle.digest('SHA-256',message).then(buf=>{
++        if (rev!==revision||fault) return;
++        const hash=Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('');
++        latest=(canAdvance?serial:'-1')+':'+quickId+':'+quickMode+':'+jumpCaps+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t');
++        deliver();
++      });
++    }
++  };
++})();
++
++// SDL's browser backend uses event.code and keyCode. Some CEF builds send an empty code for modifiers.
++window.wdControl = (index,down) => {
++  const keys=[['ArrowUp',38],['ArrowLeft',37],['ArrowDown',40],['ArrowRight',39],['Enter',13],['Control',17],['Escape',27]];
++  const [key,num]=keys[index], code=index===5?'ControlLeft':key;
++  const target=document.getElementById('canvas')||document;
++  const event=new KeyboardEvent(down?'keydown':'keyup',{key,code,location:index===5?1:0,
++    keyCode:num,which:num,ctrlKey:down&&index===5,bubbles:true,cancelable:true});
++  target.dispatchEvent(event);
++};
+diff --git a/platforms/web/vlfs.js b/platforms/web/vlfs.js
+index 914c5c7..5f0b6b0 100644
+--- a/platforms/web/vlfs.js
++++ b/platforms/web/vlfs.js
+@@ -806,6 +806,8 @@
+                         opts.onProgress(deflated.length, deflated.length, '');
+                 }
+             }
++            // Install the optional KAG adapter only for game archives, never assets.zip.
++            if (xp3Paths.length && window.WDStory) await window.WDStory.mount(this);
+             return { paths: paths, xp3Paths: xp3Paths };
+         },
+ 
+@@ -915,6 +917,16 @@
+             if (f.mode === 1) {
+                 f.entry.data = f.entry.data.subarray(0, f.entry.size);
+                 f.entry.cap = f.entry.size;
++                // Reserved VM-local mailbox, excluded from save-data persistence.
++                if (window.WDStory && f.path === '/wd-room.ksd') return 0;
++                if (window.WDStory && f.path === '/wd-room-status.txt') {
++                    window.WDStory.finished(f.entry.data);
++                    return 0;
++                }
++                if (f.path === '/wd-story.txt' && window.WDStory) {
++                    window.WDStory.write(f.entry.data);
++                    return 0;
++                }
+                 if (this.onWriteClose) {
+                     try { this.onWriteClose(f.path, f.entry.data); }
+                     catch (e) { console.warn('[vlfs] onWriteClose failed:', f.path, e); }

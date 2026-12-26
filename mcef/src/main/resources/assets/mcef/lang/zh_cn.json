@@ -1,0 +1,19 @@
+{
+  "mcef.startup.skip": "本次跳过网页功能",
+  "mcef.startup.once": "仅本次允许下载",
+  "mcef.startup.retry": "重试",
+  "mcef.startup.offline": "本地缺少可用的 Chromium 组件，当前配置禁止下载。允许本次下载不会改变离线设置。",
+  "mcef.startup.error": "Chromium 组件准备失败。请检查网络、剩余空间和日志，然后重试。",
+  "mcef.manual.recheck": "检查本地包",
+  "mcef.manual.open": "GitHub 发布页",
+  "mcef.manual.copy": "复制下载链接",
+  "mcef.manual.copied": "已复制 Windows x64 下载直链",
+  "mcef.manual.folder": "打开文件夹",
+  "mcef.manual.folder_error": "无法打开目录，请检查文件夹权限",
+  "mcef.manual.title": "手动安装  ·  GitHub  ·  Magnetite CEF %s",
+  "mcef.manual.pick": "下载文件名以 _windows64_minimal.tar.bz2 结尾的压缩包。",
+  "mcef.manual.place": "不用改名或解压，放入当前游戏实例的以下目录",
+  "mcef.manual.local": "放好后点“检查本地包”，不会联网。",
+  "mcef.manual.retry": "放好后点“重试”，将优先校验本地包。",
+  "mcef.manual.restart": "放好后重启游戏，或在下载失败时点“重试”。"
+}

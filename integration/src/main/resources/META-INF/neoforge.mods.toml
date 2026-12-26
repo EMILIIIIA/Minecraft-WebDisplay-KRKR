@@ -1,0 +1,13 @@
+modLoader="javafml"
+loaderVersion="[4,)"
+license="MIT"
+[[mods]]
+modId="wdtest"
+version="1.0"
+displayName="WebDisplays integration"
+[[dependencies.wdtest]]
+modId="webdisplays"
+type="required"
+versionRange="[2.1.0,)"
+ordering="AFTER"
+side="CLIENT"

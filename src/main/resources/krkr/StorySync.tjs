@@ -1,0 +1,486 @@
+// Kirikiroid2-Web KAG story adapter. Loaded by ScriptMgnIntf
+// through its patch.tjs hook in the virtual filesystem, before startup.tjs.
+global.wdStoryLast = "";
+global.wdStoryBranch = 0;
+global.wdStoryIdle = 0;
+global.wdStoryActive = 0;
+global.wdStoryApplied = 0;
+global.wdStoryField = function(value) {
+    return (""+value).split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
+};
+global.wdStoryDialogue = function(k) {
+    // KAGEnv can run an entire chapter inside a single [envplay] tag.
+    // Read only semantic redraw operations. Object handles vary by process.
+    var seq = k.current.redrawTextStates, text = "";
+    for (var i=0; i<seq.count && i<4096; i++) {
+        var op = [];
+        op.assign(seq[i]);
+        if (op[0]=="clear") text="";
+        if (op[0]=="processName" || op[0]=="processCh") text+=op[1];
+    }
+    return wdStoryField(text);
+};
+// The mailbox is populated by the local engine port. Neither the path nor
+// executable script can be supplied in a room command.
+global.wdRoomSerial=0;
+global.wdRoomTick=function(k,mode) {
+    if (mode!="WAIT" && mode!="CHOICE" && mode!="INTRO" && mode!="STOP") return 0;
+    var cmd=[];
+    cmd.load("file://./wd-room.txt");
+    if (cmd.count<2) return 0;
+    var serial=int(cmd[0]),load=int(cmd[1]);
+    if (serial<=0 || serial==global.wdRoomSerial) return 0;
+    if (load && mode!="INTRO" && mode!="STOP") return 0;
+    if (!load && mode!="WAIT" && mode!="CHOICE") return 0;
+    global.wdRoomSerial=serial;
+    var result=0;
+    try {
+        if (load) {
+            wdResetBatch();
+            k.loadBookMarkFromFile("file://./wd-room.ksd");
+            global.wdStoryLast="";
+            result=2;
+        } else {
+            k.saveBookMarkToFile("file://./wd-room.ksd");
+            result=1;
+        }
+    } catch(e) { result=0; }
+    var reply=[serial,result];
+    reply.save("file://./wd-room-status.txt");
+    return 1;
+};
+// One ordered input can request a small, bounded number of native KAG pages.
+// Never carry a page request across a selection, a stop or a title transition.
+// Skip only KAGEnv movie layers while advancing pages. Retain other
+// operations in a mixed batch, including sound and script state.
+global.wdMovieNames=[];
+global.wdMovieFilter=function(a){
+    if (typeof a.tagname!="String" || a.tagname!="envupdate" || typeof a.update!="Object")return a;
+    var items=a.update;
+    if (!(items instanceof "Array"))return a;
+    var names=global.wdMovieNames;
+    if (global.wdFast) {
+        for(var i=0;i<items.count;i++) {
+            var u=items[i];
+            if (typeof u=="Object" && typeof u["class"]=="String" && u["class"]=="movie" && typeof u.name=="String" && u.name!="" && names.find(u.name)<0)
+                names.add(u.name);
+        }
+    }
+    if(!names.count)return a;
+    var keep=[];
+    for(var i=0;i<items.count;i++) {
+        var u=items[i];
+        if(typeof u=="Object"){
+            if((typeof u["new"]=="String" && names.find(u["new"])>=0) || (typeof u.name=="String" && names.find(u.name)>=0)) continue;
+            var n=typeof u.del=="String"?names.find(u.del):-1;
+            if(n>=0){names.erase(n);continue;}
+        }
+        keep.add(u);
+    }
+    if (keep.count==items.count)return a;
+    var copy=%[],attrs=[];attrs.assign(a);
+    for(var n=0;n<attrs.count;n+=2)copy[attrs[n]]=attrs[n+1];
+    copy.update=keep;
+
+    return copy;
+};
+// Capture the original handler per conductor. Replacing the conductor during
+// a transition must never redirect a callback on the old one to the new one.
+global.wdTagFilter=function(a){
+    if(global.wdSeeking && global.wdMovieOwner===this.owner)try{wdSeeMovie(a.tagname);}catch(e){}
+    if(!(global.wdMovieOwner===this.owner) || (!global.wdFast && !global.wdMovieNames.count))
+        return this.saved(...);
+    var tag=a;
+    try{tag=global.wdMovieFilter(a);}catch(e){global.wdMovieNames=[];}
+    return this.saved(tag);
+};
+global.wdEnsureMovies=function(c){
+    if(global.wdMovieOwner===c || typeof c.onTag!="Object")return;
+    global.wdMovieNames=[];
+    var context=%["owner"=>c,"saved"=>(c.onTag incontextof c)];
+    c.onTag=global.wdTagFilter incontextof context;
+    global.wdMovieOwner=c;
+};
+global.wdMovieOwner=void;
+global.wdControlSerial=0;
+global.wdPages=0;
+global.wdFast=false;
+global.wdHold=0;
+global.wdReveal=false;
+global.wdCautious=false;
+global.wdLastPage="";
+global.wdSamePage=0;
+global.wdResetBatch=function(){
+    global.wdFast=false;
+    global.wdPages=0;
+    global.wdHold=0;
+    global.wdReveal=false;
+    global.wdCautious=false;
+    global.wdLastPage="";
+    global.wdSamePage=0;
+};
+global.wdModal=function(k){
+    return (typeof k.inSystemMenu=="Integer" && k.inSystemMenu)
+        || (typeof k.transShowing=="Integer" && k.transShowing)
+        || (typeof k.panelModal=="Integer" && k.panelModal);
+};
+// Only advance at a real KAG page boundary. In particular, do not force
+// skipMode from inside onPrimaryClickByKey: a page can start a transition,
+// release a layer or change conductors before that call returns.
+global.wdAdvance=function(k,c,mode,dialogue) {
+    if(mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || mode=="PAUSE" || mode=="INTRO"){
+        wdResetBatch();
+        // An advance can arrive between the WAIT report and the next timer.
+        // Acknowledge it here, without applying it to the page after a choice.
+        var pending=[];
+        pending.load("file://./wd-advance.txt");
+        if(pending.count>=2 && int(pending[0])>global.wdControlSerial)
+            global.wdControlSerial=int(pending[0]);
+        return 0;
+    }
+    if(mode!="WAIT")global.wdLastPage="";
+    if(global.wdHold>0) {
+        global.wdHold--;
+        return 1;
+    }
+    if(mode!="WAIT" || k.skipMode || k.autoMode){
+        // Let the VM reveal text via its own handler. Never accelerate an
+        // animation, media callback, script wait, or modal dialog this way.
+        if(mode=="TEXT" && global.wdFast && global.wdReveal && !k.skipMode && !k.autoMode){
+            global.wdReveal=false;
+            try{
+                if(!k.selectShowing && !k.clickWaiting && !wdModal(k) && typeof k.skipToPage=="Object")
+                    k.skipToPage();
+            }catch(e){}
+        }
+        return 0;
+    }
+    if(!global.wdPages) {
+        wdResetBatch();
+        var cmd=[];
+        cmd.load("file://./wd-advance.txt");
+        if(cmd.count<2 || int(cmd[0])<=global.wdControlSerial)return 0;
+        global.wdControlSerial=int(cmd[0]);
+        var count=int(cmd[1]);
+        if(count==-1 || count==-2){
+            // Consume a one-shot room command even if the menu closed.
+            if(!wdModal(k) && (global.wdJumpCaps & -count)){
+                if(count==-2)k.skipToStop(true,,,true);
+                else k.skipToStop(true);
+                return 1;
+            }
+            return 0;
+        }
+        global.wdPages=count;
+        global.wdCautious=cmd.count>=3 && int(cmd[2])==1;
+        global.wdFast=global.wdPages>1 || global.wdCautious;
+        if(global.wdPages<1 || global.wdPages>5){wdResetBatch();return 0;}
+    }
+    // A timer can still observe the previous click wait while an asynchronous
+    // layer is being disposed. Never send a second click to that same wait.
+    var page=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,dialogue].join("\t");
+    if(wdModal(k) || page==global.wdLastPage){
+        if(++global.wdSamePage<12)return 1;
+        wdResetBatch();
+        return 0;
+    }
+    global.wdSamePage=0;
+    global.wdLastPage=page;
+    if(global.wdFast){try{wdEnsureMovies(c);}catch(e){}}
+    global.wdPages--;
+    global.wdHold=global.wdCautious ? 4 : (global.wdFast ? 2 : 1);
+    global.wdReveal=global.wdFast && !global.wdCautious;
+    try { k.onPrimaryClickByKey(); }
+    catch(e) { wdResetBatch(); }
+    global.wdStoryLast="";
+    return 1;
+};
+// A movie skip can also cover the short pre-title animation. Resolve the
+// primary action here, on the VM's timer, and never against screen coordinates.
+global.wdOpening=true;
+global.wdOpeningTick=function(k,c,mode){
+    if(!global.wdOpening)return false;
+    if(mode!="RUN" && mode!="INTRO"){global.wdOpening=false;return false;}
+    if(mode!="INTRO" || c.lastTagName!="wbl" || k.autoMode || k.skipMode)return false;
+    var cmd=[];
+    cmd.load("file://./wd-opening.txt");
+    if(!cmd.count || int(cmd[0])!=1)return false;
+    global.wdOpening=false;
+    if(typeof k.onPrimaryClickByKey=="Object"){
+        k.onPrimaryClickByKey();
+        return true;
+    }
+    return false;
+};
+// KAG's stop command carries its own target. In KAGEnv the first
+// argument requests a jump, and the fourth asks for the scene boundary.
+// Preserve the original receiver, arguments, confirmation and stop logic.
+global.wdSeeking=false;
+global.wdCrossMovie=false;
+global.wdSeekTicks=0;
+global.wdSeekInput=0;
+global.wdSeeMovie=function(tag){
+    if(tag=="sysmovie" || tag=="movie" || tag=="playvideo" || tag=="wm")global.wdCrossMovie=true;
+};
+global.wdLastInput=function(){
+    var a=[];a.load("file://./wd-last-input.txt");
+    return a.count?int(a[0]):0;
+};
+// Some KAG games end stop-mode for the opening video. Resume the
+// choice search once at the following idle dialogue. Never cross a
+// vote, intercept manual input or turn a scene jump into a choice jump.
+global.wdSeekTick=function(k,c,mode){
+    if(!global.wdSeeking)return false;
+    if(mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || k.selectShowing ||
+       k.autoMode || ++global.wdSeekTicks>1800 || !(global.wdMenuOwner===k) ||
+       wdLastInput()!=global.wdSeekInput){
+        global.wdSeeking=false;
+        return false;
+    }
+    wdSeeMovie(c.lastTagName);
+    if(k.skipMode || mode!="WAIT")return false;
+    global.wdSeeking=false;
+    if(!global.wdCrossMovie || wdModal(k))return false;
+    k.skipToStop(true);
+    global.wdSeeking=false;
+    return true;
+};
+global.wdJumpOwner=void;
+global.wdJumpCaps=0;
+global.wdEndJump=function(){
+    var k=global.wdJumpOwner;
+    global.wdJumpOwner=void;
+    if(typeof k=="Object")try{k._allskip=false;}catch(e){}
+};
+global.wdJumpTick=function(k){
+    if(typeof global.wdJumpOwner!="Object")return;
+    try{
+        if(global.wdJumpOwner===k && k.skipMode && !k.selectShowing)return;
+    }catch(e){}
+    wdEndJump();
+};
+global.wdNativeStop=function(jump,b,c,scene){
+    var k=global.kag;
+    if(jump && k===this.owner && !k.selectShowing && !k.skipMode && !k.autoMode &&
+       (global.wdJumpCaps & (scene?2:1))){
+        global.wdSeeking=!scene;
+        global.wdCrossMovie=false;
+        global.wdSeekTicks=0;
+        if(global.wdSeeking)try{
+            global.wdSeekInput=wdLastInput();
+            wdEnsureMovies(k.mainConductor);
+        }catch(e){global.wdSeeking=false;}
+        // Only the active stop operation may pass unread text. Never use
+        // the persisted preference setter or modify read-label history.
+        if(typeof k._allskip=="Integer" && !k._allskip){
+            global.wdJumpOwner=k;
+            k._allskip=true;
+        }
+    }
+    try{
+        var result=this.saved(...);
+        wdJumpTick(k);
+        return result;
+    }catch(e){global.wdSeeking=false;wdEndJump();throw e;}
+};
+global.wdBindStop=function(k){
+    global.wdJumpCaps=0;
+    try{
+        if(typeof k.skipToStop!="Object" || !(k.skipToStop instanceof "Function"))return;
+        if(typeof k.goNextMenuItem=="Object")global.wdJumpCaps|=1;
+        if(typeof k.goNextScnMenuItem=="Object")global.wdJumpCaps|=2;
+        if(!global.wdJumpCaps)return;
+        var ctx=%["saved"=>(k.skipToStop incontextof k),"owner"=>k];
+        k.skipToStop=global.wdNativeStop incontextof ctx;
+    }catch(e){global.wdJumpCaps=0;}
+};
+global.wdButtons=function(k){
+    // The on-screen buttons can be disabled separately from the menu.
+    // Touch only the native command layers, never proxy or choice layers.
+    if(typeof k.QuickMenu!="Object" || !k.QuickMenu.enabled)return;
+    var items=k.QuickMenu.children;
+    for(var i=0;i<items.count;i++){
+        var b=items[i];
+        if(b.enabled)continue;
+        var n=b.name;
+        if(n!="next" && n!="nextscn" && n!="skip" && n!="auto")continue;
+        if(typeof b.onExecute!="Object")continue;
+        if((n=="next" && (global.wdJumpCaps & 1)) || (n=="nextscn" && (global.wdJumpCaps & 2))
+           || (n=="skip" && global.wdCanSkip) || (n=="auto" && global.wdCanAuto))b.enabled=true;
+    }
+};
+// A real, ordered click can invoke a KAG shortcut through a menu, a
+// quick-menu action or an input binding. Use the room's clock for it.
+// Other script calls keep their original parameters and receiver.
+global.wdQuickSequence=0;
+global.wdQuickCommand=0;
+global.wdMenuOwner=void;
+global.wdQuickHook=function(){
+    try{
+        var k=global.kag;
+        if(global.wdMenuOwner===k && !k.selectShowing && !global.wdInPoll && !wdModal(k)){
+            var cmd=[];
+            cmd.load("file://./wd-user.txt");
+            if(cmd.count && int(cmd[0])>0){
+                global.wdQuickSequence=int(cmd[0]);
+                global.wdQuickCommand=this.action;
+                global.wdStoryLast="";
+                return true;
+            }
+        }
+    }catch(e){}
+    return this.saved(...);
+};
+global.wdBindShortcut=function(o,name,action){
+    try{
+        if(typeof o[name]!="Object")return false;
+        var fn=o[name];
+        if(!(fn instanceof "Function"))return false;
+        // A global plugin function may already be bound to its action object.
+        var ctx=%["saved"=>(o===global ? fn : (fn incontextof o)),"action"=>action];
+        o[name]=global.wdQuickHook incontextof ctx;
+        return true;
+    }catch(e){return false;}
+};
+global.wdBoundSkip=false;
+global.wdBoundAuto=false;
+global.wdCanSkip=false;
+global.wdCanAuto=false;
+global.wdRegisterShortcuts=function(k){
+    if(!(global.wdMenuOwner===k)){
+        global.wdMenuOwner=k;
+        wdBindStop(k);
+        global.wdCanSkip=wdBindShortcut(k,"skipToNextStopByKey",1);
+        if(wdBindShortcut(k,"onSkipToNextStopMenuItemClick",1))global.wdCanSkip=true;
+        global.wdCanAuto=wdBindShortcut(k,"switchAutoModeByKey",3);
+        if(wdBindShortcut(k,"onAutoModeMenuItemClick",3))global.wdCanAuto=true;
+    }
+    // Plugins can define these actions after the first dialogue.
+    if(!global.wdBoundSkip)global.wdBoundSkip=wdBindShortcut(global,"skipmodeAction",1);
+    if(!global.wdBoundAuto)global.wdBoundAuto=wdBindShortcut(global,"automodeAction",3);
+    if(global.wdPages || k.skipMode || k.autoMode || wdModal(k))return;
+    // Enable only the controls with a shared replacement at a normal wait.
+    // Preserve read history, skip preferences and script-defined modal locks.
+    if(global.wdBoundSkip){
+        try{if(typeof k.canFastSkip=="Integer" && !k.canFastSkip)k.canFastSkip=true;}catch(e){}
+        try{if(!k.skipModeMenuItem.enabled)k.skipModeMenuItem.enabled=true;}catch(e){}
+    }
+    if(global.wdCanSkip){
+        try{if(typeof k.nextSkipEnabled=="Integer" && !k.nextSkipEnabled)k.nextSkipEnabled=true;}catch(e){}
+        try{if(!k.skipToNextStopMenuItem.enabled)k.skipToNextStopMenuItem.enabled=true;}catch(e){}
+    }
+    try{if((global.wdJumpCaps & 1) && !k.goNextMenuItem.enabled)k.goNextMenuItem.enabled=true;}catch(e){}
+    try{if((global.wdJumpCaps & 2) && !k.goNextScnMenuItem.enabled)k.goNextScnMenuItem.enabled=true;}catch(e){}
+    try{wdButtons(k);}catch(e){}
+    if(global.wdCanAuto || global.wdBoundAuto){
+        try{if(!k.autoModeMenuItem.enabled)k.autoModeMenuItem.enabled=true;}catch(e){}
+    }
+};
+// Some browser / SDL builds merge identical positions. At an idle dialogue
+// or menu refresh the game's own mouse-move handler at its current native
+// coordinates. Never invent a click, modify the cursor or start a game timer.
+global.wdHoverSerial=0;
+global.wdHoverPoll=0;
+global.wdHoverTick=function(k,mode){
+    if(++global.wdHoverPoll<3)return;
+    global.wdHoverPoll=0;
+    var request=[];
+    request.load("file://./wd-hover.txt");
+    if(!request.count || int(request[0])<=global.wdHoverSerial)return;
+    global.wdHoverSerial=int(request[0]);
+    if(mode!="WAIT" && mode!="STOP" && mode!="PAUSE")return;
+    if(global.wdFast || k.selectShowing || k.skipMode || k.autoMode || wdModal(k))return;
+    if(typeof k.onMouseMove!="Object" || !(k.onMouseMove instanceof "Function"))return;
+    if(typeof k.primaryCursorX!="Integer" || typeof k.primaryCursorY!="Integer")return;
+    var x=k.primaryCursorX,y=k.primaryCursorY;
+    if(x<0 || y<0 || x>=k.primaryLayer.width || y>=k.primaryLayer.height)return;
+    k.onMouseMove(x,y,0);
+};
+global.wdStoryOnce = function() {
+    try {
+        var k=global.kag, c=k.mainConductor;
+        if (c.curStorage=="") return;
+        var mode="RUN", dialogue="", choices=[], chart="";
+        try { chart=wdStoryField(global.f.currentChartPos); } catch(e) {}
+        if (!k.selectShowing) global.wdStoryActive=0;
+        if (k.selectShowing) {
+            var layer=k.selectLayer, buttons=layer.selects;
+            mode="BLOCK";
+            if (layer.visible && layer.enabled && buttons.count>0 && buttons.count<=16) {
+                for (var i=0; i<buttons.count; i++) {
+                    var b=buttons[i];
+                    if (!b.enabled || !b.visible) { choices=[]; break; }
+                    choices.add(wdStoryField(b.message));
+                    choices.add(wdStoryField(b.storage));
+                    choices.add(wdStoryField(b.target));
+                }
+                if (choices.count==buttons.count*3) {
+                    if (!global.wdStoryActive) {
+                        global.wdStoryActive=1;
+                        global.wdStoryBranch++;
+                    }
+                    // Only a pair of integers is accepted. The button object and
+                    // callback come from this VM's own currently visible select layer.
+                    if (global.wdStoryApplied!=global.wdStoryBranch) {
+                        var cmd=[];
+                        cmd.load("file://./wd-choice.txt");
+                        if (cmd.count>=2 && int(cmd[0])==global.wdStoryBranch) {
+                            var index=int(cmd[1]);
+                            if (index>=0 && index<buttons.count) {
+                                global.wdStoryApplied=global.wdStoryBranch;
+                                layer.onButtonClick(buttons[index]);
+                                return;
+                            }
+                        }
+                    }
+                    mode="CHOICE";
+                }
+            }
+        } else if (k.clickWaiting) {
+            mode="WAIT";
+            try { dialogue=wdStoryDialogue(k); } catch (e) {}
+        } else if (c.status==0 && c.lastTagName=="s") mode="STOP";
+        else if (c.status==0 && !k.skipMode && !k.autoMode) mode="PAUSE";
+        else if (!k.skipMode && (c.lastTagName=="sysvoice" || c.lastTagName=="wbl")) mode="INTRO";
+        else if (c.lastTagName=="ch" && !k.skipMode) mode="TEXT";
+        wdJumpTick(k);
+        if(mode=="WAIT"){try{wdRegisterShortcuts(k);}catch(e){}}
+        try{if(wdSeekTick(k,c,mode))return;}catch(e){global.wdSeeking=false;}
+        if (wdRoomTick(k,mode)) return;
+        try { if(wdOpeningTick(k,c,mode))return; } catch(e) { global.wdOpening=false; }
+        if (wdAdvance(k,c,mode,dialogue)) {
+            // A synchronous callback may already have replaced the scene.
+            // Never dereference the previous conductor after that handoff.
+            if(!(global.kag===k) || !(k.mainConductor===c)){
+                wdResetBatch();
+                return;
+            }
+            mode="RUN";
+        }
+        var data=[wdStoryField(c.curStorage),wdStoryField(c.curLabel),c.curLine,c.curPos,
+                  c.callStackDepth,mode,wdStoryField(c.lastTagName),int(k.autoMode),int(k.skipMode),dialogue,chart,global.wdStoryBranch,
+                  int(typeof k.onPrimaryClickByKey=="Object"),global.wdControlSerial,
+                  global.wdQuickSequence,global.wdQuickCommand,global.wdJumpCaps];
+        for (var j=0; j<choices.count; j++) data.add(choices[j]);
+        var key=data.join("\t");
+        // Repeat a static state locally every ~2s. A Java render tick
+        // alone cannot tell whether the KAG timer is still alive.
+        if (key!=global.wdStoryLast || ++global.wdStoryIdle>=32) {
+            global.wdStoryIdle=0;
+            data.save("file://./wd-story.txt");
+            global.wdStoryLast=key;
+        }
+        try{wdHoverTick(k,mode);}catch(e){}
+    } catch(e) {
+        // kag and its layers are created/destroyed by the game script.
+    }
+};
+global.wdInPoll=false;
+global.wdStoryPoll = new Timer(function(){
+    if(global.wdInPoll)return;
+    global.wdInPoll=true;
+    try{wdStoryOnce();}catch(e){}
+    global.wdInPoll=false;
+}, "");
+global.wdStoryPoll.interval=60;
+global.wdStoryPoll.enabled=true;

@@ -1,0 +1,24 @@
+WebDisplay-KRKR 2.5.1
+Independent fork of WebDisplays REMASTER 2.1.0 for NeoForge 1.21.1.
+WebDisplays and the independent additions in this fork use the MIT license.
+Original WebDisplays by BARBOTIN Nicolas (Montoyo), CinemaMod Group and contributors.
+NeoForge port by brother-bill and contributors. REMASTER by Xmutsix.
+https://github.com/CinemaMod/webdisplays
+https://github.com/brother-bill/webdisplays-mc
+https://www.curseforge.com/minecraft/mc-mods/webdisplays-remaster
+REMASTER 2.1.0 input JAR SHA-256
+2C61926EB8049A098679C5D3710714D49E831152D8B017B822E99EB00849C85E
+
+EMILIIIIA provided the design and implementation approach. OpenAI Codex
+wrote the new implementation for this fork. Original code and assets
+remain credited to their authors. The fork changes input, placement,
+screen management, video synchronization and browser lifetime. It adds
+optional Sable support, a local KRKR player and multiplayer progress,
+transfers, voting, room recovery and a remote keyboard.
+
+Includes a modified MCEF library from CinemaMod under LGPL-2.1-or-later.
+Full text, change notice and JCEF notices are in the nested library JAR.
+Source, including build scripts and the modified library, is available
+with this release at
+https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.5.1
+See THIRD_PARTY_NOTICES.md for applicable licenses and provenance.

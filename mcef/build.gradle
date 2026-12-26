@@ -1,0 +1,62 @@
+// The nested library is separate from the MIT WebDisplays sources.
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev'
+}
+group = 'com.cinemamod'
+version = '2.1.6-1.21.1-krkrcraft.160.4-compat158'
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+java.withSourcesJar()
+neoForge {
+    version = '21.1.268'
+    mods { mcef { sourceSet sourceSets.main } }
+}
+def pins = new Properties()
+file('src/main/resources/mcef-runtime.properties').withInputStream { pins.load(it) }
+tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+jar {
+    exclude 'assets/**', 'mcef.mixins.json'
+    manifest.attributes('FMLModType': 'GAMELIBRARY', 'Implementation-Title': 'MCEF (WebDisplay-KRKR)',
+                        'Automatic-Module-Name': 'com.cinemamod.mcef',
+                        'Implementation-Version': project.version, 'java-cef-commit': pins.commit)
+    from(['LICENSE', 'CHANGES.md']) { into 'META-INF/licenses/mcef' }
+    from('licenses') { into 'META-INF/licenses' }
+}
+tasks.withType(AbstractArchiveTask).configureEach {
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+}
+
+// The integration fixture stays outside all published JARs.
+def nativeArchive = file(providers.gradleProperty('windowsArchive')
+        .getOrElse("build/fixtures/${pins['windows_amd64.revision']}/windows_amd64.tar.bz2"))
+tasks.register('runtimeChecks', JavaExec) {
+    mustRunAfter 'fetchTestRuntime'
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath + sourceSets.main.compileClasspath
+    mainClass = 'com.cinemamod.mcef.RuntimeChecks'
+    args nativeArchive.absolutePath
+}
+
+tasks.register('fetchTestRuntime', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath + sourceSets.main.compileClasspath
+    mainClass = 'com.cinemamod.mcef.FetchRuntime'
+    args layout.buildDirectory.dir('fixtures').get().asFile.absolutePath
+}
+
+// Run in its own JVM and disposable profile. Keep the argument visible to Win32 CEF.
+tasks.register('launcherChecks', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.output + sourceSets.main.output + sourceSets.main.compileClasspath.filter { it.name.startsWith("gson-") }
+    mainClass = 'com.cinemamod.mcef.LauncherArgumentCheck'
+    def runtime = file(providers.gradleProperty('launcherRuntime')
+            .getOrElse("smoke/run/mods/mcef-libraries/${pins['windows_amd64.revision']}/windows_amd64"))
+    systemProperty 'jcef.path', runtime.absolutePath
+    args '--version', '1.21.1'
+    workingDir = layout.buildDirectory.dir('launcher-check').get().asFile
+    doFirst {
+        if (!new File(runtime,'jcef.dll').isFile()) throw new GradleException('Specify -PlauncherRuntime=<windows_amd64 directory>')
+        workingDir.mkdirs()
+    }
+}

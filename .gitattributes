@@ -1,0 +1,15 @@
+# The embedded web runtime must survive checkout on Windows and Unix.
+*.wasm binary
+*.zip binary
+*.jar binary
+*.png binary
+*.ogg binary
+src/main/resources/krkr/*.js text eol=lf
+src/main/resources/krkr/*.tjs text eol=lf
+src/main/resources/krkr/*.html text eol=lf
+src/main/resources/krkr/LICENSE-* -text
+engine-patches/*.patch text eol=lf
+gradlew text eol=lf
+gradlew.bat text eol=crlf
+*.bin binary
+mcef/src/main/resources/mcef-runtime/**/*.json -text

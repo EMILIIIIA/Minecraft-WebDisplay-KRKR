@@ -1,0 +1,11 @@
+{
+  "id": "webdisplays/keyboards",
+  "requires_api": 2,
+  "leave_both_hands_to_minecraft": {
+    "items": [
+      "webdisplays:gal_remote",
+      "webdisplays:laserpointer",
+      "create:linked_controller"
+    ]
+  }
+}
