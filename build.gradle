@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.141'
 }
 group = 'net.montoyo.wd'
-version = '2.6.0'
+version = '2.6.1'
 base.archivesName = 'WebDisplay-KRKR'
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 neoForge {
@@ -72,6 +72,13 @@ tasks.register('checkRoomBookmarks', JavaExec) {
     mainClass = 'net.montoyo.wd.gal.RoomBookmarkChecks'
 }
 tasks.named('check') { dependsOn 'checkRoomBookmarks' }
+
+tasks.register('checkGalLibrary', JavaExec) {
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'net.montoyo.wd.gal.GalLibraryChecks'
+}
+tasks.named('check') { dependsOn 'checkGalLibrary' }
 
 // Isolate the mock HTTPS handler in a disposable JVM, using a locally supplied engine fixture.
 tasks.register('checkEngineCache', JavaExec) {

@@ -11,7 +11,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
-if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.0.jar' }
+if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.1.jar' }
 $base=Join-Path $PSScriptRoot "run\dedicated\$Round"
 $signals=Join-Path $base 'signals'
 $test=Join-Path $base $Role

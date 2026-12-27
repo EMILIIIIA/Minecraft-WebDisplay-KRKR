@@ -168,7 +168,7 @@ public final class GalMenu extends Screen {
         var running=GalClient.find(target);
         text(gui,running==null?"KRKR  /  config/webdisplay-krkr":"播放中 · "+running.game.label(),91,10,w-100,0xff90decf);
         if(show.isEmpty()){
-            String empty=GalClient.loading()?"正在读取游戏并计算 SHA-256…":upload?"将含 data.xp3 的目录或 ZIP 放入游戏目录":"服务器暂无游戏，切换到本机上传";
+            String empty=GalClient.loading()?"正在读取游戏并计算 SHA-256…":upload?"请在游戏目录放入 XP3、游戏文件夹或 ZIP":"服务器暂无游戏，切换到本机上传";
             text(gui,empty,13,61,w-25,0xffbdd1de);
         }
         for(int i=0;i<rows&&first+i<show.size();i++){

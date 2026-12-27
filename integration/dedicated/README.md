@@ -1,6 +1,6 @@
 # WebDisplay-KRKR 独立服回归
 
-这组测试用于 Minecraft 1.21.1、NeoForge 21.1.268 和 WebDisplay-KRKR 2.6.0。测试模组只放在隔离的 ModDevGradle 工程中。不要将它放进正式整合包。
+这组测试用于 Minecraft 1.21.1、NeoForge 21.1.268 和 WebDisplay-KRKR 2.6.1。测试模组只放在隔离的 ModDevGradle 工程中。不要将它放进正式整合包。
 
 ## 独立服三客户端点击回归
 
@@ -76,7 +76,7 @@ Start-Sleep -Milliseconds 380
 4. 关闭可能争用鼠标的游戏，保持两个测试窗口运行。首次运行需让 Gradle 获取独立服的依赖。之后可加 `-Offline` 使用已缓存的依赖。
 
 ~~~powershell
-./integration/Test-Dedicated.ps1 -Libraries 'D:\test\mcef-libraries' -GalPackage 'D:\test\LocalGame.zip' -WebDisplaysJar 'D:\test\WebDisplay-KRKR-2.6.0.jar'
+./integration/Test-Dedicated.ps1 -Libraries 'D:\test\mcef-libraries' -GalPackage 'D:\test\LocalGame.zip' -WebDisplaysJar 'D:\test\WebDisplay-KRKR-2.6.1.jar'
 ~~~
 
 ## 断言

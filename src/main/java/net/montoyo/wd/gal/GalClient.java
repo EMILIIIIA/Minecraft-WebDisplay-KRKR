@@ -197,7 +197,7 @@ public final class GalClient {
         WasmTrap trap;
         void queryHistory(){history.clear();offer.with(HISTORY,0,"").send();}
         void report(){
-            var text="WebDisplay-KRKR 2.6.0 / "+WDNetworkRegistry.NETWORK_VERSION+"\ngameSha256="+game.sha()+"\nreasonCode="+lastReason+
+            var text="WebDisplay-KRKR 2.6.1 / "+WDNetworkRegistry.NETWORK_VERSION+"\ngameSha256="+game.sha()+"\nreasonCode="+lastReason+
                     "\nwasm="+(trap==null?"":trap.kind()+":"+trap.frames())+
                     "\nwasmThread="+(trap==null?"":trap.thread())+"\nlaunchStage="+stage()+"\nfailedStage="+failedStage+
                     "\nfailedStep="+lastFailure+"\nlastMode="+lastMode+"\nlastDialogueSha256="+lastDigest+

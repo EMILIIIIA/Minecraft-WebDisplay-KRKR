@@ -40,8 +40,8 @@ public final class GalLibrary {
         if (!Files.isDirectory(root,NOFOLLOW_LINKS)) throw new IOException("游戏目录不可用");
         return root;
     }
-    private static Path cache() throws IOException {
-        Path path=root().resolve(".cache");
+    private static Path cache(Path dir) throws IOException {
+        Path path=dir.resolve(".cache");
         Files.createDirectories(path);
         if (!Files.isDirectory(path,NOFOLLOW_LINKS)) throw new IOException("缓存目录不可用");
         return path;
@@ -70,22 +70,84 @@ public final class GalLibrary {
     private static void checkXp3(InputStream in) throws IOException {
         try(in){if(!Arrays.equals(in.readNBytes(HEADER.length),HEADER))throw new IOException("无效的 XP3 文件头");}
     }
-    // Flat packages only. In particular, savedata, arbitrary scripts, DLLs and symlinks stay local.
+    @FunctionalInterface
+    private interface Open { InputStream get() throws IOException; }
+    private record Part(String name, long size, long crc, Open source) {
+        boolean xp3() {return name.toLowerCase(Locale.ROOT).endsWith(".xp3");}
+        boolean data() {return name.equalsIgnoreCase("data.xp3");}
+    }
+
+    // An arbitrary local launch name is never sent to another player. The wire format stays strict.
+    private static boolean localXp3(String n) {
+        return n.toLowerCase(Locale.ROOT).endsWith(".xp3") && !n.startsWith(".")
+                && n.indexOf('/')<0 && n.indexOf('\\')<0 && n.indexOf(':')<0
+                && n.chars().noneMatch(Character::isISOControl);
+    }
+    private static List<Part> zipParts(ZipFile z, boolean local) throws IOException {
+        if(z.size()>512)throw new IOException("文件过多");
+        var parts=new ArrayList<Part>();
+        for(var it=z.entries();it.hasMoreElements();){
+            var e=it.nextElement();
+            if((!allowed(e.getName()) && !(local && localXp3(e.getName())))
+                    ||(e.getMethod()!=ZipEntry.STORED && e.getMethod()!=ZipEntry.DEFLATED))
+                throw new IOException("仅支持根目录内 XP3 和 patch.tjs");
+            parts.add(new Part(e.getName(),e.getSize(),e.getCrc(),()->z.getInputStream(e)));
+        }
+        return parts;
+    }
+    private static long checkParts(List<Part> parts) throws IOException {
+        if(parts.size()>512)throw new IOException("文件过多");
+        var names=new HashSet<String>();
+        long total=0;
+        for(var part:parts){
+            if(!names.add(part.name.toLowerCase(Locale.ROOT)))throw new IOException("重复文件名");
+            if(part.size<0 || part.size>MAX || (total+=part.size)>MAX)throw new IOException("游戏超过 8 GiB");
+            if(part.xp3()) checkXp3(part.source.get());
+            else if(part.size>4*1024*1024)throw new IOException("patch.tjs 过大");
+        }
+        return total;
+    }
+    // Never apply local launch-name inference to a network transfer.
     static void validate(Path p) throws IOException {
         if(!file(p)||Files.size(p)>MAX) throw new IOException("文件大小超限");
         try(ZipFile z=new ZipFile(p.toFile())){
-            if(z.size()>512)throw new IOException("文件过多");
-            var names=new HashSet<String>();
-            long total=0;
-            for(var it=z.entries();it.hasMoreElements();){
-                var e=it.nextElement();
-                String key=e.getName().toLowerCase(Locale.ROOT);
-                if(!allowed(key)||!names.add(key)||e.getSize()<0||e.getSize()>MAX||(total+=e.getSize())>MAX
-                        ||(e.getMethod()!=0&&e.getMethod()!=8))throw new IOException("仅支持根目录内 XP3 和 patch.tjs");
-                if(key.endsWith(".xp3")) checkXp3(z.getInputStream(e));
-                else if (e.getSize()>4*1024*1024) throw new IOException("patch.tjs 过大");
-            }
-            if(!names.contains("data.xp3"))throw new IOException("缺少 data.xp3");
+            var parts=zipParts(z,false);
+            checkParts(parts);
+            if(parts.stream().noneMatch(Part::data))throw new IOException("缺少 data.xp3");
+        }
+    }
+
+    private static Part entry(List<Part> parts, String hint) throws IOException {
+        var archives=parts.stream().filter(Part::xp3).toList();
+        for(Part part:archives)if(part.data())return part;
+        if(!hint.isEmpty()){
+            for(Part part:archives)if(part.name.equalsIgnoreCase(hint))return part;
+            throw new IOException("指定的启动包不存在");
+        }
+        if(archives.size()==1)return archives.getFirst();
+        // Updates may ship their own startup.tjs. Prefer the unique base game in that case.
+        var launchers=new ArrayList<Part>();
+        for(Part part:archives){
+            if(Xp3Index.hasStartup(part.source.get(),part.size))launchers.add(part);
+        }
+        if(launchers.size()==1)return launchers.getFirst();
+        var main=launchers.stream().filter(p->!p.name.matches("(?i)patch(?:[0-9]+|[-_ .].*)?\\.xp3")).toList();
+        if(main.size()==1)return main.getFirst();
+        throw new IOException("无法确定 XP3 入口，请指定启动文件名");
+    }
+    private static String entryHint(Path hint)throws IOException {
+        if(!file(hint))return "";
+        try(var in=Files.newInputStream(hint,NOFOLLOW_LINKS)){
+            byte[] bytes=in.readNBytes(1025);
+            if(bytes.length>1024)throw new IOException("入口提示文件过大");
+            return new String(bytes,java.nio.charset.StandardCharsets.UTF_8).replaceFirst("^\uFEFF","").strip();
+        }
+    }
+    private static boolean standardZip(Path path)throws IOException{
+        if(Files.size(path)>MAX)throw new IOException("文件大小超限");
+        try(var zip=new ZipFile(path.toFile())){
+            if(zip.size()>512)throw new IOException("文件过多");
+            return zip.stream().anyMatch(e->e.getName().equalsIgnoreCase("data.xp3"));
         }
     }
     private static final Map<Path,Cached> KNOWN=new HashMap<>();
@@ -100,26 +162,38 @@ public final class GalLibrary {
             return stream.filter(p->!base(p).startsWith(".")).sorted(Comparator.comparing(GalLibrary::base)).limit(1024).toList();
         }
     }
-    private static Path packaged(Path source,List<Path> files,String stamp)throws IOException {
+    private static Path packaged(Path dir,Path source,List<Path> files,String stamp,boolean zip,String hintName)throws IOException {
+        Path cache=cache(dir);
         // The source fingerprint is a cache hint only. Rehash the stored archive on cold start.
         String key=HexFormat.of().formatHex(digest().digest(source.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
         String mark=HexFormat.of().formatHex(digest().digest(stamp.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
-        Path hint=cache().resolve(key+".index");
+        Path hint=cache.resolve(key+".index");
         if(file(hint)&&Files.size(hint)==128){
             String prev=Files.readString(hint);
             if(prev.startsWith(mark)&&prev.substring(64).matches("[a-f0-9]{64}")){
-                Path archive=cache().resolve(prev.substring(64)+".zip");
+                Path archive=cache.resolve(prev.substring(64)+".zip");
                 if(file(archive)&&Files.size(archive)<=MAX&&hash(archive).equals(prev.substring(64)))return archive;
             }
         }
-        Path result=pack(files);
+        Path result;
+        if(zip){
+            try(var z=new ZipFile(source.toFile())){
+                result=pack(cache,zipParts(z,true),hintName);
+            }
+        }else{
+            var parts=new ArrayList<Part>();
+            for(Path f:files)parts.add(new Part(base(f),Files.size(f),-1,()->Files.newInputStream(f,NOFOLLOW_LINKS)));
+            result=pack(cache,parts,hintName);
+        }
         Files.writeString(hint,mark+base(result).substring(0,64),StandardOpenOption.CREATE,
                 StandardOpenOption.TRUNCATE_EXISTING,StandardOpenOption.WRITE,NOFOLLOW_LINKS);
         return result;
     }
-    public static synchronized List<Game> scan() throws IOException {
+    public static List<Game> scan() throws IOException {
+        return scan(root());
+    }
+    static synchronized List<Game> scan(Path dir) throws IOException {
         var out=new LinkedHashMap<String,Game>();
-        var dir=root();
         var entries=new ArrayList<>(list(dir));
         boolean loose=entries.stream().anyMatch(p->base(p).equalsIgnoreCase("data.xp3")&&file(p));
         if(loose) entries.addFirst(dir);
@@ -129,20 +203,27 @@ public final class GalLibrary {
                 String key=base(p).toLowerCase(Locale.ROOT);
                 boolean zip=key.endsWith(".zip") && file(p);
                 List<Path> files;
+                String hint="";
                 if(Files.isDirectory(p,NOFOLLOW_LINKS)){
-                    files=list(p).stream().filter(f->file(f)&&allowed(base(f))).toList();
-                    if(files.stream().noneMatch(f->base(f).equalsIgnoreCase("data.xp3")))continue;
-                }else if(zip||(!loose && key.endsWith(".xp3") && file(p))) files=List.of(p);
-                else continue;
-                String stamp=stamp(files);
+                    var children=list(p);
+                    boolean hasData=children.stream().anyMatch(f->base(f).equalsIgnoreCase("data.xp3")&&file(f));
+                    files=children.stream().filter(f->file(f)&&(allowed(base(f))||(!hasData&&localXp3(base(f))))).toList();
+                    if(files.stream().noneMatch(f->localXp3(base(f))))continue;
+                    if(!hasData)hint=entryHint(p.resolve("webdisplay-entry.txt"));
+                }else if(zip||(!loose && key.endsWith(".xp3") && file(p))){
+                    files=List.of(p);
+                    if(zip)hint=entryHint(p.resolveSibling(base(p)+".entry.txt"));
+                }else continue;
+                String stamp=stamp(files)+(hint.isEmpty()?"":"entry="+hint);
                 Cached prev=KNOWN.get(p);
                 Game g;
                 if(prev!=null&&prev.stamp.equals(stamp)&&file(prev.game.path)&&Files.size(prev.game.path)==prev.game.size) g=prev.game;
                 else {
                     String label=name(p.equals(dir)?"data":base(p).replaceFirst("(?i)(?:-[a-f0-9]{12})?\\.(zip|xp3)$",""));
-                    Path pkg=zip?p:packaged(p,files,stamp);
+                    boolean direct=zip&&standardZip(p);
+                    Path pkg=direct?p:packaged(dir,p,files,stamp,zip,hint);
                     validate(pkg);
-                    String sha=zip?hash(pkg):base(pkg).substring(0,64);
+                    String sha=direct?hash(pkg):base(pkg).substring(0,64);
                     g=new Game(label,sha,Files.size(pkg),pkg);
                     KNOWN.put(p,new Cached(stamp,g));
                 }
@@ -152,35 +233,40 @@ public final class GalLibrary {
         KNOWN.keySet().retainAll(entries);
         return List.copyOf(out.values());
     }
-    private static Path pack(List<Path> files) throws IOException {
-        long size=0;
-        if(files.size()>512)throw new IOException("文件过多");
-        for(Path f:files){
-            if(Files.size(f)>MAX || (size+=Files.size(f))>MAX) throw new IOException("游戏超过 8 GiB");
-            if(base(f).toLowerCase(Locale.ROOT).endsWith(".xp3"))checkXp3(Files.newInputStream(f,NOFOLLOW_LINKS));
+    private static Path pack(Path cache, List<Part> parts, String hint) throws IOException {
+        long size=checkParts(parts);
+        Part primary=entry(parts,hint);
+        if(!primary.data()){
+            // Put the alias in its normal position so changing just the launch filename keeps the same SHA.
+            parts.sort(Comparator.comparing(p->p==primary?"data.xp3":p.name));
         }
-        if(Files.getFileStore(root()).getUsableSpace()<size+(128L<<20))throw new IOException("打包空间不足");
+        for(Part part:parts)if(part!=primary&&!allowed(part.name))throw new IOException("不支持的资源包文件名");
+        if(Files.getFileStore(cache).getUsableSpace()<size+(128L<<20))throw new IOException("打包空间不足");
         var md=digest();
-        var temp=Files.createTempFile(cache(),"pack-", ".part");
+        var temp=Files.createTempFile(cache,"pack-", ".part");
         try{
             try(var zip=new ZipOutputStream(new BufferedOutputStream(new DigestOutputStream(Files.newOutputStream(temp),md),1<<20))){
                 byte[] buf=new byte[1<<20];
-                for(Path f:files){
-                    String n=files.size()==1?"data.xp3":base(f).toLowerCase(Locale.ROOT);
-                    CRC32 crc=new CRC32();
-                    try(var stream=Files.newInputStream(f,NOFOLLOW_LINKS)){
-                        int len;
-                        while((len=stream.read(buf))>=0)crc.update(buf,0,len);
+                for(Part part:parts){
+                    String n=part==primary?"data.xp3":part.name.toLowerCase(Locale.ROOT);
+                    long checksum=part.crc;
+                    if(checksum<0){
+                        CRC32 crc=new CRC32();
+                        try(var stream=part.source.get()){
+                            int len;
+                            while((len=stream.read(buf))>=0)crc.update(buf,0,len);
+                        }
+                        checksum=crc.getValue();
                     }
                     var e=new ZipEntry(n);
                     e.setTimeLocal(java.time.LocalDateTime.of(2000,1,1,0,0));
-                    e.setMethod(ZipEntry.STORED);e.setSize(Files.size(f));e.setCrc(crc.getValue());
+                    e.setMethod(ZipEntry.STORED);e.setSize(part.size);e.setCrc(checksum);
                     zip.putNextEntry(e);
-                    try(var stream=Files.newInputStream(f,NOFOLLOW_LINKS)){stream.transferTo(zip);}
+                    try(var stream=part.source.get()){stream.transferTo(zip);}
                     zip.closeEntry();
                 }
             }
-            Path dest=cache().resolve(HexFormat.of().formatHex(md.digest())+".zip");
+            Path dest=cache.resolve(HexFormat.of().formatHex(md.digest())+".zip");
             Files.move(temp,dest,StandardCopyOption.REPLACE_EXISTING);
             return dest;
         }finally{Files.deleteIfExists(temp);}

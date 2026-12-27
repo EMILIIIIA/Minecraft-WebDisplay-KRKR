@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $wrapper = Join-Path $project 'gradlew.bat'
-$mod = Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.0.jar'
+$mod = Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.1.jar'
 $Libraries = (Resolve-Path -LiteralPath $Libraries).Path
 if (!(Test-Path -LiteralPath $mod -PathType Leaf)) {throw 'Build the WebDisplays jar first.'}
 if ($SableJar) {
