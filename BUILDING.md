@@ -38,7 +38,7 @@ SHA-256  be071f45c31ffe5f850d98e0241ca9ff2d7c5187abf4afb043ad8cab42aa0a7d
 .\gradlew.bat "-PjadeJar=D:\deps\jade.jar" "-PsableJar=D:\deps\sable.jar" build
 ```
 
-Linux 和 macOS 可用 `./gradlew`。成品在 `build/libs/WebDisplay-KRKR-2.6.1.jar`。构建包含游戏库入口识别、书签、剧情状态、语言资源和贴图检查。正式更新实例时退出游戏，删除旧模组 JAR 后放入新文件，无需保留 `.disabled` 副本。
+Linux 和 macOS 可用 `./gradlew`。成品在 `build/libs/WebDisplay-KRKR-2.6.2.jar`。构建包含游戏库入口识别、书签、剧情状态、语言资源和贴图检查。正式更新实例时退出游戏，删除旧模组 JAR 后放入新文件，无需保留 `.disabled` 副本。
 
 ## 替换 MCEF
 

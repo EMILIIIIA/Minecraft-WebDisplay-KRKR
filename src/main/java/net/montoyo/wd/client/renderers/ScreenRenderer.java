@@ -12,6 +12,7 @@ import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.blockentity.BlockEntityRenderer;
 import net.minecraft.client.renderer.blockentity.BlockEntityRendererProvider;
+import net.minecraft.world.phys.AABB;
 import net.montoyo.wd.WebDisplays;
 import net.montoyo.wd.entity.ScreenBlockEntity;
 import net.montoyo.wd.entity.ScreenData;
@@ -68,6 +69,20 @@ public class ScreenRenderer implements BlockEntityRenderer<ScreenBlockEntity> {
 	private final Vector3i tmpi = new Vector3i();
 	private final Vector3f tmpf = new Vector3f();
 	
+    // A large display can remain in view after its anchor's entire section
+    // has left the camera frustum. NeoForge also culls global block entities
+    // against getRenderBoundingBox before calling shouldRender.
+    @Override
+    public boolean shouldRenderOffScreen(ScreenBlockEntity te) {
+        return true;
+    }
+
+    @Override
+    public @NotNull AABB getRenderBoundingBox(ScreenBlockEntity te) {
+        // The browser and laser sit 0.005 to 0.0064 blocks above the face.
+        return te.getRenderBoundingBox().inflate(0.01);
+    }
+
     // Override the vanilla 64-block check against the anchor corner. The
     // lifecycle already uses the transformed centre of each individual face.
     @Override

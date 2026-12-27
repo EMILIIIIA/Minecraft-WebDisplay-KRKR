@@ -12,7 +12,7 @@
 
 ## 安装
 
-**2.6.1 沿用协议 13。** 支持识别不同名称的 XP3 启动包。安装和联机时请使用配套版本。详见[入口识别说明](RELEASE-2.6.1.md)、[已知问题](RELEASE-2.6.0.md)和[验证记录](REQUIREMENTS.md)。
+**2.6.2 沿用协议 13。** 修复近距离看向大屏边缘时画面变黑的问题。安装和联机时请使用配套版本。详见[近距离显示修复](RELEASE-2.6.2.md)、[入口识别说明](RELEASE-2.6.1.md)、[已知问题](RELEASE-2.6.0.md)和[验证记录](REQUIREMENTS.md)。
 
 1. 使用 Minecraft Java 1.21.1、Java 21 和 NeoForge。验证环境为 NeoForge 21.1.268、Windows x64。
 2. 退出游戏和服务端，删除旧版 WebDisplays、WebDisplay-KRKR 和独立 MCEF。客户端和独立服的 `mods/` 都只放一份同版本 JAR。使用本地发行包时以包内版本为准。[公开发行历史](https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases)可能尚未提供该版本。依赖独立 MCEF 模组 ID 的其他模组可能不兼容。

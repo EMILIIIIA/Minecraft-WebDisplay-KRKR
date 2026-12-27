@@ -272,6 +272,16 @@ public final class Peer {
     void probe(Minecraft mc,ScreenBlockEntity panel)throws Exception{
         var data=panel.getScreen(FACE);
         if(data.browser instanceof WDClientBrowser wd&&wd.gameInput!=null&&wd!=browser){
+            // Look at the far corner up close, with the anchor and possibly
+            // its section out of view. Both the texture and dot must survive.
+            var renderer=mc.getBlockEntityRenderDispatcher().getRenderer(panel);
+            check(renderer!=null && renderer.shouldRenderOffScreen(panel),"screen tied to anchor section");
+            var bounds=renderer.getRenderBoundingBox(panel);
+            var origin=panel.getBlockPos();
+            for(double x:new double[]{.125,data.size.x-.125})
+                for(double y:new double[]{.125,data.size.y-.125})
+                    check(bounds.contains(origin.getX()+x,origin.getY()+y,origin.getZ()+1.0064),
+                          "screen corner outside render bounds: "+bounds);
             browser=wd;frames=0;last="";wasClosed=false;
             log("VM "+(++instance));signal("vm-"+PH+"-"+ROLE+"-"+instance);
         }

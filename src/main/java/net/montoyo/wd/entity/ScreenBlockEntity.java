@@ -485,7 +485,9 @@ public class ScreenBlockEntity extends BlockEntity {
             }
 
             if (box == null) {
-                box = new MutableAABB(
+                // Negative right/up axes must be ordered before combining faces.
+                box = new MutableAABB();
+                box.setAndCheck(
                     (double)(origin.x + fx + ox),
                     (double)(origin.y + fy),
                     (double)(origin.z + fz + oz),
