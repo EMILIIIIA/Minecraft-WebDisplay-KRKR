@@ -20,7 +20,7 @@ import net.montoyo.wd.net.server_bound.*;
  */
 @EventBusSubscriber(modid = "webdisplays", bus = EventBusSubscriber.Bus.MOD)
 public class WDNetworkRegistry {
-    public static final String NETWORK_VERSION = "11";
+    public static final String NETWORK_VERSION = "13";
 
     @SubscribeEvent
     public static void register(RegisterPayloadHandlersEvent event) {

@@ -59,11 +59,25 @@ public final class Peer {
             counts.merge((inbound?"rx-":"tx-")+p.op(),1,Integer::sum);
             if(p.op()==net.montoyo.wd.gal.GalPacket.Op.STATE){
                 maxState=Math.max(maxState,p.data().length);
-                if(!p.text().isEmpty()||p.data().length>8192)unexpected=true;
+                if(inbound||!p.text().matches("[0-9]{1,10}")||p.data().length==0||p.data().length>8192)unexpected=true;
             }else{
                 switch(p.op()){
                     case READY -> {if(p.value()==2)active=System.nanoTime();}
-                    case LOAD_ROOM -> {load=System.nanoTime();bytes=0;tail=0;}
+                    case LOAD_ROOM, HOT_LOAD -> {load=System.nanoTime();bytes=0;tail=0;}
+                    case POINTER, POINTER_ACK -> {
+                        boolean dispatch=p.op()==net.montoyo.wd.gal.GalPacket.Op.POINTER;
+                        if(inbound!=dispatch||p.data().length==0||p.data().length>8192)unexpected=true;
+                        if(dispatch&&load>0)tail++;
+                        log("protocol "+p.op()+" "+p.value()+" "+p.text());
+                    }
+                    case INPUT -> {
+                        boolean click=p.text().startsWith("CLICK,");
+                        if(inbound||p.data().length>8192||click!=(p.data().length>0))unexpected=true;
+                        log("protocol INPUT "+p.value());
+                    }
+                    case MENU_INPUT, ALIGN_PAGE, RETRY_JUMP -> {
+                        if(!inbound||p.data().length==0||p.data().length>8192)unexpected=true;
+                    }
                     case ROOM_PART -> {if(inbound)bytes+=p.data().length;else saved++;}
                     case ROOM_OK -> {restored++;ack=System.nanoTime();}
                     case ROOM_FAIL -> {failed++;error=p.text();}

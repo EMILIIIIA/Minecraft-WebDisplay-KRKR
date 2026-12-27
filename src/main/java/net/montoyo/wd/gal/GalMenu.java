@@ -36,10 +36,14 @@ public final class GalMenu extends Screen {
         }
         add("仅重连我",10,32,68,()->{slot.recover(0);minecraft.setScreen(null);});
         add("导出诊断",82,32,68,slot::report);
+        int panel=Math.min(130,w/2-12);
+        add("跟随基准玩家",10,54,panel,()->{slot.offer.with(FOLLOW,slot.step,"").send();minecraft.setScreen(null);});
         if(!canEdit())return;
+        add(font.plainSubstrByWidth("切换基准 · "+slot.reference+" ›",w-panel-34),
+                14+panel,54,w-panel-24,()->slot.offer.with(CHANGE_REFERENCE,0,"").send());
         add("固定当前档",154,32,74,()->{slot.offer.with(PIN,0,"").send();slot.queryHistory();});
         add("刷新",w-55,32,46,()->recovery(slot));
-        int count=Math.max(1,(h-136)/21);
+        int count=Math.max(1,(h-132)/21);
         var entries=new ArrayList<>(slot.history.entrySet());
         int pages=Math.max(1,(entries.size()+count-1)/count);
         recoverPage=Math.min(pages-1,recoverPage);
@@ -47,7 +51,7 @@ public final class GalMenu extends Screen {
             var entry=entries.get(recoverPage*count+i);
             String key=entry.getKey();
             String label=(key.equals(selected)?"▶ ":"")+"#"+key+"   "+entry.getValue();
-            add(font.plainSubstrByWidth(label,w-30),10,73+21*i,w-20,()->{selected=key;confirm=null;rebuild();});
+            add(font.plainSubstrByWidth(label,w-30),10,77+21*i,w-20,()->{selected=key;confirm=null;rebuild();});
         }
         int y=h-28;
         add("上一页",10,y,46,()->{recoverPage--;selected=confirm=null;rebuild();}).active=recoverPage>0;
@@ -92,7 +96,8 @@ public final class GalMenu extends Screen {
     }
     private void rebuild(){
         clearWidgets();version=GalClient.generation;
-        int boss=GalClient.transferring()?24:0;
+        int boss=Math.min(3,GalProgress.rows()+(GalClient.transferring()?1:0))*24;
+        boss=Math.min(boss,Math.max(0,height-168));
         w=Math.min(404,width-12);h=Math.min(300,height-boss-8);
         rows=Math.max(1,(h-124)/24);
         left=(width-w)/2;top=(height-h+boss)/2;
@@ -145,12 +150,15 @@ public final class GalMenu extends Screen {
     }
     @Override public void render(GuiGraphics gui,int mouseX,int mouseY,float dt){
         renderBackground(gui,mouseX,mouseY,dt);
-        if(GalClient.transferring())minecraft.gui.getBossOverlay().render(gui);
+        if(GalClient.transferring()||GalProgress.rows()>0)minecraft.gui.getBossOverlay().render(gui);
         gui.fill(left,top,left+w,top+h,0xf0121926);
         gui.fill(left,top,left+w,top+2,0xff55d7ba);
         if(recovery){
             text(gui,"房间恢复",10,13,w-70,0xffa2f5de);
-            text(gui,canEdit()?"选择检查点 · 固定档保留到下次固定":"仅屏幕管理者可更改全房进度",10,58,w-20,0xffbdd1de);
+            if(!canEdit()){
+                var live=GalClient.find(target);
+                if(live!=null)text(gui,"基准 · "+live.reference,18+Math.min(130,w/2-12),59,w/2-16,0xffbdd1de);
+            }
             String hint=confirm==null?"仅重连我不会回退其他玩家":"全房将回到 #"+confirm+"，未保存进度将丢失";
             text(gui,hint,10,h-43,w-20,confirm==null?0xffb7cfe3:0xffffb970);
             for(var widget:renderables)widget.render(gui,mouseX,mouseY,dt);

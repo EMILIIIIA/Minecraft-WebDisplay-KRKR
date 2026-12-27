@@ -2,6 +2,32 @@
 // Game script and dialogue stay in this VM.
 (() => {
   'use strict';
+  // ErrorEvent.error is often null after crossing a worker boundary. Extract
+  // the frames in the VM that raised the trap, before Emscripten rethrows it.
+  function trapData(error) {
+    const kind=/table index is out of bounds/i.test(error.message)?'table':
+        /function signature mismatch/i.test(error.message)?'signature':
+        /unreachable/i.test(error.message)?'unreachable':'other';
+    const frames=[];
+    for(const m of String(error.stack||'').matchAll(/wasm-function\[(\d{1,8})\]:(0x[\da-fA-F]{1,12})\b/g)) {
+      frames.push(m[1]+'@'+m[2]);
+      if(frames.length===8)break;
+    }
+    return kind+':'+frames.join(',');
+  }
+  if(typeof window==='undefined') {
+    let sent=false;
+    function forward(error) {
+      if(sent||!(error instanceof WebAssembly.RuntimeError))return;
+      sent=true;
+      self.postMessage({wdWasm:trapData(error)});
+    }
+    self.addEventListener('error',ev=>forward(ev.error));
+    self.addEventListener('unhandledrejection',ev=>forward(ev.reason));
+    // Classic pthread. Keep the same directory, query and original handlers.
+    importScripts('index.js'+self.location.search);
+    return;
+  }
   // Install before the SDL and OpenAL contexts are created. Preserve the game's
   // own mixer levels by routing just the final connection through a master gain.
   const masters = new Map();
@@ -92,21 +118,46 @@
     fetch('room-'+id,{method:'POST',body,cache:'no-store'}).catch(()=>{});
   }
   // A trapped WASM instance can no longer produce truthful heartbeats.
-  let fault=false;
-  function reportTrap(error) {
-    if(!mounted||fault||!(error instanceof WebAssembly.RuntimeError))return;
+  let fault=false, reported=false;
+  function reportTrap(data,source) {
+    if(!mounted||reported)return;
     fault=true;
-    // Keep only the trap kind and numeric frames. A full stack would also
-    // contain the local player URL and potentially user-provided paths.
-    const kind=/table index is out of bounds/i.test(error.message)?'table':
-        /unreachable/i.test(error.message)?'unreachable':'other';
-    const frames=Array.from(String(error.stack||'').matchAll(/wasm-function\[(\d{1,8})\]:(0x[\da-f]{1,12})/ig),
-        m=>m[1]+'@'+m[2]).slice(0,8);
-    latest='TRAP:'+kind+':'+frames.join(',');
+    reported=true;
+    latest='TRAP:'+data+':'+source;
     deliver();
   }
-  window.addEventListener('error',ev=>reportTrap(ev.error));
-  window.addEventListener('unhandledrejection',ev=>reportTrap(ev.reason));
+  function mainTrap(error) {
+    if(error instanceof WebAssembly.RuntimeError)reportTrap(trapData(error),'main');
+  }
+  // Only wrap the bundled classic worker, never a blob or a different script.
+  if(typeof window.Worker==='function')window.Worker=new Proxy(window.Worker,{
+    construct(target,args,ctor) {
+      if(args[1]?.name!=='em-pthread')return Reflect.construct(target,args,ctor);
+      const url=new URL(args[0],document.baseURI);
+      const engine=new URL('index.js',document.baseURI);
+      const local=url.origin===engine.origin&&url.pathname===engine.pathname&&args[1].type!=='module';
+      if(local)args[0]=new URL('story-sync.js'+url.search,engine);
+      const thread=Reflect.construct(target,args,ctor);
+      if(local)thread.addEventListener('message',ev=>{
+        const data=ev.data?.wdWasm;
+        if(typeof data==='string'&&data.length<=208&&
+            /^(table|signature|unreachable|other):(?:\d{1,8}@0x[\da-fA-F]{1,12}(?:,\d{1,8}@0x[\da-fA-F]{1,12}){0,7})?$/.test(data))
+          reportTrap(data,'worker');
+      });
+      thread.addEventListener('error',ev=>{
+        if(!mounted||fault)return;
+        if(ev.error instanceof WebAssembly.RuntimeError)return reportTrap(trapData(ev.error),'worker');
+        if(!/^(?:Uncaught (?:\(in promise\) )?)?(?:WebAssembly\.)?RuntimeError: /.test(ev.message))return;
+        // A forwarded message may still be queued. Stop heartbeats now and
+        // retain the old category-only fallback if the worker has exited.
+        fault=true;
+        setTimeout(()=>reportTrap(trapData(ev),'worker'),local?50:0);
+      });
+      return thread;
+    }
+  });
+  window.addEventListener('error',ev=>mainTrap(ev.error));
+  window.addEventListener('unhandledrejection',ev=>mainTrap(ev.reason));
   // CEF can deliver GLFW input with an empty DOM code. SDL uses the
   // physical code for its key-state table, independently of text input.
   const special={
@@ -162,7 +213,38 @@
       else old.up();
     }
   }
+  // CEF input and executeJavaScript travel over separate queues. Arm first,
+  // return the pre-click KAG sample, then wait for BOTH real browser edges.
+  // An unrelated hover or another timer tick cannot complete the ticket.
+  let pointer=null;
+  function pointerStage(id,stage) {
+    window.VLFS.registerOverlayFile('/wd-pointer.txt',wide(id+'\n'+stage+'\n'));
+  }
+  window.addEventListener('mousedown',event=>{
+    if(!pointer||fault||pointer.down||event.button!==pointer.button)return;
+    pointer.down=true;
+    window.WDStory.user(pointer.step);
+  },true);
+  window.addEventListener('mouseup',event=>{
+    if(!pointer?.down||fault||event.button!==pointer.button)return;
+    const pending=pointer;
+    // Let the SDL event handler finish before publishing the release marker.
+    setTimeout(()=>{
+      if(pointer!==pending||fault)return;
+      pointer=null;
+      pointerStage(pending.id,2);
+    },0);
+  },true);
   window.WDStory = {
+    armPointer(id,step,button) {
+      if(!mounted||fault||!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(step)||step<0||
+          ![0,1,2].includes(button))return;
+      pointer={id,step,button:[0,2,1][button],down:false};
+      pointerStage(id,1);
+    },
+    cancelPointer(id) {
+      if(pointer?.id===id)pointer=null;
+    },
     key:physicalKey,
     volume(percent) {
       if (!Number.isFinite(percent)) return;
@@ -183,7 +265,12 @@
       fs.registerOverlayFile('/wd-user.txt',wide(seq+'\n'));
       if(seq) inputTimer=setTimeout(()=>fs.registerOverlayFile('/wd-user.txt',wide('0\n')),600);
     },
-    async checkpoint(id,load) {
+    calibrate(id,expected,jumpStep=0) {
+      if(!mounted||fault||!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(expected)||expected<0||
+          !Number.isSafeInteger(jumpStep)||jumpStep<0)return;
+      window.VLFS.registerOverlayFile('/wd-sync.txt',wide(id+'\n'+expected+'\n'+jumpStep+'\n'));
+    },
+    async checkpoint(id,load,hot=false) {
       if(!mounted||!Number.isSafeInteger(id)||id<=0)return;
       active=id;
       if(load) endOpening();
@@ -194,9 +281,14 @@
           if(!r.ok)throw Error('No room bookmark');
           const bytes=expand(new Uint8Array(await r.arrayBuffer()));
           if(id!==active)return;
+          if(hot){
+            this.user(0);
+            fs.registerOverlayFile('/wd-advance.txt',wide('0\n0\n'));
+            fs.registerOverlayFile('/wd-choice.txt',wide('0\n-1\n'));
+          }
           fs.registerOverlayFile('/wd-room.ksd',bytes);
         }else fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
-        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?1:0)+'\n'));
+        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?(hot?2:1):0)+'\n'));
       }catch(e){reply(id,new Uint8Array(0));}
     },
     finished(bytes) {
@@ -234,13 +326,15 @@
       fs.registerOverlayFile('/wd-user.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-hover.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
+      fs.registerOverlayFile('/wd-sync.txt',wide('0\n0\n'));
+      fs.registerOverlayFile('/wd-pointer.txt',wide('0\n0\n'));
       fs.registerOverlayFile('/wd-last-input.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-advance.txt',wide('0\n0\n'));
       fs.registerOverlayFile('/wd-opening.txt',wide('0\n'));
       mounted=true;
     },
-    skipMovie(line,pos) {
-      if (!mounted || fault || !movie || movie[0]!==line || movie[1]!==pos) return;
+    skipMovie(line,pos,openingOnly=false) {
+      if (!mounted || fault || (openingOnly && !opening) || !movie || movie[0]!==line || movie[1]!==pos) return;
       // Some KAG titles follow the movie with a click-skippable logo sequence.
       // Arm only the first music-label wait. Never queue a mouse click on the menu.
       if (opening) {
@@ -251,12 +345,12 @@
       window.wdControl(6,true);
       setTimeout(()=>window.wdControl(6,false),65);
     },
-    jump(seq,scene) {
-      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<=0) return;
-      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'));
+    jump(seq,scene,sample=0) {
+      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<=0 || !Number.isSafeInteger(sample) || sample<0) return;
+      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'+sample+'\n'));
     },
     advance(seq,pages,cautious=false) {
-      if(!mounted||fault||!Number.isSafeInteger(seq)||seq<=0||![1,5].includes(pages))return;
+      if(!mounted||fault||!Number.isSafeInteger(seq)||seq<=0||![1,2,5].includes(pages))return;
       if(!canAdvance) {
         window.wdControl(4,true);
         setTimeout(()=>window.wdControl(4,false),70);
@@ -271,8 +365,8 @@
     write(bytes) {
       if(fault)return;
       const lines=utf16.decode(bytes).replace(/\r/g,'').replace(/\n$/,'').split('\n');
-      if (lines.length<17) return;
-      const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,...items]=lines;
+      if (lines.length<22) return;
+      const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt,...items]=lines;
       if(opening && mode!=='RUN' && mode!=='INTRO') endOpening();
       movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? [Number(line),Number(pos)] : null;
       canAdvance=confirm==='1';
@@ -283,7 +377,7 @@
       crypto.subtle.digest('SHA-256',message).then(buf=>{
         if (rev!==revision||fault) return;
         const hash=Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('');
-        latest=(canAdvance?serial:'-1')+':'+quickId+':'+quickMode+':'+jumpCaps+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t');
+        latest=[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt].join(':')+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t');
         deliver();
       });
     }
@@ -291,7 +385,7 @@
 })();
 
 // SDL's browser backend uses event.code and keyCode. Some CEF builds send an empty code for modifiers.
-window.wdControl = (index,down) => {
+if(typeof window!=='undefined')window.wdControl = (index,down) => {
   const keys=[['ArrowUp',38],['ArrowLeft',37],['ArrowDown',40],['ArrowRight',39],['Enter',13],['Control',17],['Escape',27]];
   const [key,num]=keys[index], code=index===5?'ControlLeft':key;
   const target=document.getElementById('canvas')||document;

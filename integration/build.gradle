@@ -16,6 +16,7 @@ neoForge {
     runs {
         server {
             server()
+            systemProperty 'wdtest.trio', providers.gradleProperty('trio').getOrElse('false')
             jvmArgument '-Xlog:class+load=info:file=wd-classes.log'
             gameDirectory = runDir
             systemProperty 'wdtest.signals', providers.gradleProperty('signals').getOrElse('')
@@ -24,6 +25,7 @@ neoForge {
         }
         client {
             client()
+            systemProperty 'wdtest.trio', providers.gradleProperty('trio').getOrElse('false')
             gameDirectory = runDir
             systemProperty 'wdtest.branch', providers.gradleProperty('branch').getOrElse('false')
             systemProperty 'wdtest.gal', providers.gradleProperty('gal').getOrElse('false')
@@ -37,7 +39,7 @@ neoForge {
                 systemProperty 'wdtest.youtube', providers.gradleProperty('youtube').getOrElse('false')
                 systemProperty 'wdtest.signals', providers.gradleProperty('signals').get()
                 systemProperty 'wdtest.round', providers.gradleProperty('round').getOrElse('1')
-                programArguments.addAll('--username', peer == 'host' ? 'WDHost' : 'WDGuest')
+                programArguments.addAll('--username', peer == 'host' ? 'WDHost' : peer == 'third' ? 'WDThird' : 'WDGuest')
             }
             systemProperty 'wdtest.baseline', providers.gradleProperty('baseline').getOrElse('false')
             if (providers.gradleProperty('testLibraries').isPresent())

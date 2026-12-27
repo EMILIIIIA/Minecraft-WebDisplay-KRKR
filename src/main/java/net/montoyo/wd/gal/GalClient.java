@@ -4,9 +4,11 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.BossEvent.BossBarColor;
 import net.montoyo.wd.compat.ScreenSpace;
 import net.montoyo.wd.entity.ScreenBlockEntity;
 import net.montoyo.wd.entity.ScreenData;
+import net.montoyo.wd.net.WDNetworkRegistry;
 import net.montoyo.wd.utilities.browser.WDClientBrowser;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -170,7 +172,14 @@ public final class GalClient {
         final GalLibrary.Game game;
         ScreenData data;
         GalWeb web;
-        CompletableFuture<java.nio.file.Path> engine;
+        GalRuntime.Task engine;
+        final GalProgress calibration=new GalProgress();
+        String reference="等待就绪";
+        int probe,loadedToken;
+        GalClick pointer;
+        GalPacket lastReceipt;
+        int lastTicket,pointerTicks;
+        boolean injected;
         boolean engineUnavailable;
         WDClientBrowser browser;
         boolean failed;
@@ -180,14 +189,17 @@ public final class GalClient {
         String failedStage="none";
         boolean dirty,tracking,canAdvance,cautious;
         int waitForControl,controlTicks,silentTicks,stuck;
+        boolean waitingJump;
         final RecoveryBudget budget=new RecoveryBudget();
         final Map<String,String> history=new LinkedHashMap<>();
         int lastFailure=-1,lastReason;
-        String lastMode="none",lastDigest="",trap="";
+        String lastMode="none",lastDigest="";
+        WasmTrap trap;
         void queryHistory(){history.clear();offer.with(HISTORY,0,"").send();}
         void report(){
-            var text="WebDisplay-KRKR 2.5.2 / 11\ngameSha256="+game.sha()+"\nreasonCode="+lastReason+
-                    "\nwasm="+trap+"\nlaunchStage="+stage()+"\nfailedStage="+failedStage+
+            var text="WebDisplay-KRKR 2.6.0 / "+WDNetworkRegistry.NETWORK_VERSION+"\ngameSha256="+game.sha()+"\nreasonCode="+lastReason+
+                    "\nwasm="+(trap==null?"":trap.kind()+":"+trap.frames())+
+                    "\nwasmThread="+(trap==null?"":trap.thread())+"\nlaunchStage="+stage()+"\nfailedStage="+failedStage+
                     "\nfailedStep="+lastFailure+"\nlastMode="+lastMode+"\nlastDialogueSha256="+lastDigest+
                     "\nstep="+step+"\nstate="+(state==null?"none":state.mode())+"\nsilentTicks="+silentTicks+"\n";
             try{
@@ -219,6 +231,7 @@ public final class GalClient {
             if(reason==1)cautious=true;
             int faultStep=incoming==null?step:incoming.seq;
             if(!manual){
+                if(reason!=1)trap=null;
                 lastFailure=faultStep;lastReason=reason;failedStage=stage();
                 com.mojang.logging.LogUtils.getLogger().warn("KRKR recovery room={} stage={} reason={} step={}",
                         offer.id(),failedStage,reason,faultStep);
@@ -243,6 +256,14 @@ public final class GalClient {
         }
         void tick(){
             if(failed||MC.level==null||MC.player==null)return;
+            if(pointer!=null&&++pointerTicks>=120){
+                com.mojang.logging.LogUtils.getLogger().warn(
+                        "KRKR pointer timeout room={} id={} ticket={} step={} injected={}",
+                        offer.id(),pointer.id(),pointer.ticket(),pointer.step(),injected);
+                // No raw retry after an uncertain release. Recovery is local
+                // and uses the existing per-position retry budget.
+                recover(3);return;
+            }
             var panel=MC.level.getBlockEntity(offer.pos());
             var be=panel instanceof ScreenBlockEntity b?b:null;
             var current=be==null?null:be.getScreen(offer.face());
@@ -277,26 +298,24 @@ public final class GalClient {
                     }
                     return;
                 }
-                if(engine==null)engine=GalRuntime.prepare((source,attempt)->MC.execute(()->{
-                    if(slots.get(offer.id())!=this||!tracking)return;
-                    notice(attempt==1?"正在从固定构建下载 KRKR 引擎（约 22 MiB）":
-                            "KRKR 引擎下载或校验失败，切换到"+source.label+"（"+attempt+"/"+GalRuntime.ATTEMPTS+"）");
-                }));
-                if(!engine.isDone())return;
-                if(engine.isCompletedExceptionally()){
-                    try{engine.join();}catch(CompletionException ex){
+                if(engine==null)engine=GalRuntime.prepare();
+                GalProgress.watch(engine);
+                if(!engine.future.isDone())return;
+                if(engine.future.isCompletedExceptionally()){
+                    boolean firstFailure=GalProgress.reportFailure(engine);
+                    try{engine.future.join();}catch(CompletionException ex){
                         com.mojang.logging.LogUtils.getLogger().warn("KRKR engine unavailable",ex.getCause());
-                        notice("KRKR 引擎未就绪 · "+ex.getCause().getMessage());
+                        if(firstFailure)notice("KRKR 引擎未就绪 · "+ex.getCause().getMessage());
                     }
                     engine=null;failed=true;engineUnavailable=true;generation++;
                     offer.with(READY,0,"").send();
                     status="引擎未就绪，请在恢复页查看下载地址";
-                    if(MC.player!=null)MC.player.displayClientMessage(engineHelp(),false);
+                    if(firstFailure&&MC.player!=null)MC.player.displayClientMessage(engineHelp(),false);
                     return;
                 }
                 try{
                     int instance=++incarnation;
-                    web=new GalWeb(found,engine.join(),namespace,net.montoyo.wd.client.audio.ScreenVolume.get(be,offer.face()),raw->MC.execute(()->{
+                    web=new GalWeb(found,engine.future.join(),namespace,net.montoyo.wd.client.audio.ScreenVolume.get(be,offer.face()),raw->MC.execute(()->{
                         if(incarnation==instance&&web!=null&&slots.get(offer.id())==this)update(raw);
                     }),(token,body)->MC.execute(()->{
                         if(incarnation==instance&&web!=null&&slots.get(offer.id())==this)saved(token,body);
@@ -349,35 +368,52 @@ public final class GalClient {
             }
             else if(quiet>0)quiet--;
             else if(++heartbeat>=20||dirty&&heartbeat>=2){
-                offer.binary(STATE,step,state.wire()).send();
+                sendState();
                 dirty=false;heartbeat=0;
                 if(step>0&&state.mode()==StoryState.Mode.RUN&&++stuck==60)notice("演出长时间未推进。如已卡死，请打开 Gal → 恢复 → 仅重连我");
             }
         }
+        void sendState(){
+            new GalPacket(STATE,offer.pos(),offer.face(),offer.id(),step,Integer.toString(probe),state.wire()).send();
+        }
         void update(String raw){
             try{
                 if(raw.equals("TRAP")||raw.startsWith("TRAP:")){
-                    trap=raw.length()<=240&&raw.matches("TRAP:(table|unreachable|other):[0-9a-fA-Fx@,]*")
-                            ?raw.substring(5):"other";
+                    trap=WasmTrap.parse(raw);
+                    com.mojang.logging.LogUtils.getLogger().warn("KRKR WASM trap room={} step={} kind={} thread={} frames={}",
+                            offer.id(),incoming==null?step:incoming.seq,trap.kind(),trap.thread(),trap.frames());
                     recover(1);return;
                 }
                 int cut=raw.indexOf('\n');
-                if(cut<1||cut>32)return;
+                if(cut<1||cut>95)return;
                 var header=raw.substring(0,cut).split(":",-1);
-                if(header.length!=4)return;
+                if(header.length!=9)return;
                 int done=Integer.parseInt(header[0]);
                 int shortcut=Integer.parseInt(header[1]),intent=Integer.parseInt(header[2]);
                 int caps=Integer.parseInt(header[3]);
+                int sample=Integer.parseInt(header[4]),loaded=Integer.parseInt(header[5]);
+                int ticket=Integer.parseInt(header[6]),phase=Integer.parseInt(header[7]);
+                int jumpReceipt=Integer.parseInt(header[8]);
+                if(ticket<0||phase<0||phase>4)return;
+                if(sample<probe||loaded<loadedToken)return;
                 if(caps<0||caps>3)return;
                 var next=StoryState.parse(raw.substring(cut+1));
                 silentTicks=0;
+                if(probe!=sample){probe=sample;dirty=true;heartbeat=2;}
+                loadedToken=loaded;
                 if(jumpCaps!=caps){jumpCaps=caps;generation++;}
-                if(shortcut>lastShortcut&&shortcut<=step&&intent>=1&&intent<=3){
+                if(pointer!=null&&ticket==pointer.ticket())pointerSample(phase,next,shortcut);
+                if(shortcut>lastShortcut&&shortcut<=step&&intent>=1&&intent<=4){
                     lastShortcut=shortcut;
                     if(incoming==null&&!next.voting())offer.with(QUICK,shortcut,""+intent).send();
                 }
                 canAdvance=done>=0;
-                if(waitForControl>0&&done==waitForControl){waitForControl=0;dirty=true;}
+                if(waitingJump&&waitForControl>0&&Math.abs(jumpReceipt)==waitForControl){
+                    com.mojang.logging.LogUtils.getLogger().info("KRKR jump room={} step={} result={} mode={}",
+                            offer.id(),waitForControl,jumpReceipt>0?"native_called":"guarded",next.mode());
+                    if(jumpReceipt<0)hint("本机界面已变化，正在核对跳转位置");
+                    waitingJump=false;waitForControl=0;dirty=true;
+                }else if(!waitingJump&&waitForControl>0&&done==waitForControl){waitForControl=0;dirty=true;}
                 if(next.equals(state))return;
                 if(state==null){
                     com.mojang.logging.LogUtils.getLogger().info("KRKR engine ready room={} ageTicks={} mode={}",
@@ -386,6 +422,9 @@ public final class GalClient {
                     if(age>=1200)offer.with(READY,1,"").send();
                 }
                 state=next;dirty=true;stuck=0;
+                // Empty-hand input is raycast on the server. Publish the
+                // operator's new surface even while its acknowledgement waits.
+                if(pointer!=null&&injected)sendState();
                 if(browser!=null){
                     browser.storyState=state;
                     if(state.voting())releaseAll();
@@ -400,6 +439,9 @@ public final class GalClient {
         }
         void close(boolean restore){
             incarnation++;
+            probe=loadedToken=0;hot=false;engine=null;
+            pointer=null;lastReceipt=null;pointerTicks=0;injected=false;waitingJump=false;
+            calibration.hide();
             incoming=capture=null;issued=staged=false;restoreDelay=matched=0;
             if(browser!=null){
                 browser.gameInput=null;
@@ -421,7 +463,10 @@ public final class GalClient {
             browser.executeJavaScript("window.WDStory?.hover?.("+active+")",web.url,0);
         }
         public void mouse(int x,int y,int button,boolean wheel){
-            submit(GalAction.mouse(data,x,y,button,wheel));
+            var action=GalAction.mouse(data,x,y,button,wheel);
+            if(wheel){submit(action);return;}
+            if(incoming!=null||state==null||!state.clickable()||!action.valid())return;
+            new GalPacket(INPUT,offer.pos(),offer.face(),offer.id(),step,action.wire(),state.wire()).send();
         }
         public void key(int key,boolean down,boolean typed){
             submit(typed?new GalAction(GalAction.Kind.TYPE,0,0,key):GalAction.key(key,down));
@@ -476,14 +521,63 @@ public final class GalClient {
             try{for(int key:List.copyOf(held.keySet()))press(GalAction.key(key,false));}
             finally{browser.gameInput=this;}
         }
-        private void click(int x,int y,int button){
-            browser.sendMouseMove(x,y);
-            browser.sendMousePress(x,y,button);
-            browser.sendMouseRelease(x,y,button);
+        private void beginPointer(GalPacket msg){
+            if(browser==null||browser.isReleased()||incoming!=null||state==null)return;
+            GalClick click=GalClick.read(msg);
+            if(click.ticket()==lastTicket){
+                if(lastReceipt!=null)lastReceipt.send();
+                return;
+            }
+            if(click.ticket()<lastTicket||pointer!=null||click.step()!=step+(click.local()?0:1))return;
+            pointer=click;
+            lastTicket=click.ticket();lastReceipt=null;injected=false;pointerTicks=0;
+            browser.executeJavaScript("window.WDStory?.armPointer("+lastTicket+","
+                    +(click.local()?0:click.step())+","+click.action().arg()+")",web.url,0);
+        }
+        private void pointerSample(int phase,StoryState next,int shortcut){
+            GalClick click=pointer;
+            if((phase==1||phase==4)&&!injected){
+                if(phase==4||!next.acceptsClickFrom(click.before())||waitForControl!=0){
+                    browser.executeJavaScript("window.WDStory?.cancelPointer("+click.ticket()+")",web.url,0);
+                    finishPointer(GalClick.Result.GUARDED,next);
+                    return;
+                }
+                var action=click.action();
+                int x=GalAction.pixel(action.x(),GalAction.width(data));
+                int y=GalAction.pixel(action.y(),GalAction.height(data));
+                injected=true;
+                browser.setFocus(true);
+                browser.gameInput=null;
+                try{
+                    browser.sendMouseMove(x,y);
+                    browser.sendMousePress(x,y,action.arg());
+                    browser.sendMouseRelease(x,y,action.arg());
+                }finally{browser.gameInput=this;}
+                return;
+            }
+            if((phase==2||phase==3)&&injected){
+                var result=!click.local()&&shortcut==click.step()?GalClick.Result.SHORTCUT
+                        :!next.equals(click.before())?GalClick.Result.CHANGED
+                        :phase==3?GalClick.Result.HANDLED:GalClick.Result.UNCHANGED;
+                finishPointer(result,next);
+            }
+        }
+        private void finishPointer(GalClick.Result result,StoryState next){
+            var click=pointer;
+            if(!click.local())step=click.step();
+            pointer=null;
+            lastReceipt=click.receipt(offer,result,next);
+            lastReceipt.send();
+            com.mojang.logging.LogUtils.getLogger().info(
+                    "KRKR pointer room={} id={} ticket={} source={} step={} before={} after={} result={} ticks={}",
+                    offer.id(),click.id(),click.ticket(),click.source(),step,click.before().mode(),
+                    next.mode(),result,pointerTicks);
+            dirty=true;heartbeat=2;quiet=0;
         }
         RoomBookmark.Incoming incoming,capture;
-        boolean staged,issued;
+        boolean staged,issued,hot;
         int restoreDelay,matched;
+        StoryState loadingMovie;
         long restoreStarted;
         void saved(int serial,byte[] body){
             if(incoming!=null&&incoming.serial==serial){
@@ -502,26 +596,34 @@ public final class GalClient {
         }
         void failedRestore(){
             if(incoming!=null)offer.with(ROOM_FAIL,incoming.serial,"").send();
-            incoming=null;staged=false;issued=false;
+            incoming=null;staged=false;issued=false;hot=false;
             if(web!=null)web.clear();
         }
         void loadTick(){
             if(!staged||state==null)return;
             if(!issued){
-                if((state.mode()==StoryState.Mode.INTRO||state.mode()==StoryState.Mode.STOP)&&++restoreDelay>=6){
+                if(hot&&(!state.idlePage()||waitForControl!=0)){failedRestore();return;}
+                // A cold VM can enter its splash movie before the first room
+                // bookmark arrives. Never send that skip to a healthy peer.
+                if(!hot&&state.movie()&&!state.equals(loadingMovie)){
+                    loadingMovie=state;
+                    browser.executeJavaScript("window.WDStory?.skipMovie("+state.line()+","+state.column()+",true)",web.url,0);
+                    return;
+                }
+                if(hot||(state.mode()==StoryState.Mode.INTRO||state.mode()==StoryState.Mode.STOP)&&++restoreDelay>=6){
                     issued=true;restoreStarted=System.nanoTime();
-                    browser.executeJavaScript("window.WDStory?.checkpoint("+incoming.serial+",true)",web.url,0);
+                    browser.executeJavaScript("window.WDStory?.checkpoint("+incoming.serial+",true,"+hot+")",web.url,0);
                 }
                 return;
             }
-            if(System.nanoTime()-restoreStarted>45_000_000_000L){failedRestore();return;}
-            if(!incoming.state.equals(state)){matched=0;return;}
+            if(System.nanoTime()-restoreStarted>(hot?6_000_000_000L:45_000_000_000L)){failedRestore();return;}
+            if(loadedToken!=incoming.serial||!incoming.state.equals(state)){matched=0;return;}
             if(++matched<4)return;
             step=incoming.seq;
             com.mojang.logging.LogUtils.getLogger().info("KRKR local restore seq={} loadMs={}",step,
                     (System.nanoTime()-restoreStarted)/1000000);
             offer.binary(ROOM_OK,incoming.serial,state.wire()).send();
-            incoming=null;issued=false;staged=false;web.clear();
+            incoming=null;issued=false;staged=false;hot=false;web.clear();
             dirty=true;heartbeat=2;
         }
         void checkpoint(GalPacket p){
@@ -542,8 +644,17 @@ public final class GalClient {
                 StoryState target=StoryState.parse(new String(p.data(),java.nio.charset.StandardCharsets.UTF_8));
                 if(!RoomBookmark.savable(target))throw new IllegalArgumentException();
                 var operation=new RoomBookmark.Incoming(token,p.value(),target);
-                if(p.op()==LOAD_ROOM){
-                    incoming=operation;capture=null;
+                if(p.op()==LOAD_ROOM||p.op()==HOT_LOAD){
+                    if(incoming!=null)throw new IllegalArgumentException();
+                    hot=p.op()==HOT_LOAD;
+                    if(hot){
+                        if(state==null||!state.idlePage()||!target.idlePage()||waitForControl!=0||
+                                !state.sameRoute(target)||step>p.value()){
+                            hot=false;throw new IllegalArgumentException();
+                        }
+                        releaseAll();
+                    }
+                    incoming=operation;capture=null;loadingMovie=null;
                     restoreDelay=matched=0;issued=false;staged=false;
                 }else{
                     if(p.value()!=step||!target.equals(state)||incoming!=null)throw new IllegalArgumentException();
@@ -557,6 +668,55 @@ public final class GalClient {
             browser.executeJavaScript("window.WDStory?.advance("+sequence+","+count+","+careful+")",web.url,0);
         }
         void input(GalPacket p){
+            if(p.op()==REFERENCE){
+                reference=p.text().isEmpty()?"等待就绪":p.text();generation++;return;
+            }
+            if(p.op()==CALIBRATION){
+                if(p.value()==0)calibration.hide();
+                else calibration.show(p.text(),p.value()<0?BossBarColor.RED:p.value()==100?
+                        BossBarColor.GREEN:BossBarColor.YELLOW,Math.max(0,p.value())/100f,
+                        p.value()==100?28:p.value()<0?80:220);
+                return;
+            }
+            if(p.op()==POINTER){beginPointer(p);return;}
+            if(p.op()==POINTER_SKIP){
+                if(state==null||incoming!=null||pointer!=null||p.value()>step+1)return;
+                if(p.value()==step+1)step=p.value();
+                sendState();
+                return;
+            }
+            if(p.op()==MENU_INPUT){
+                if(browser==null||browser.isReleased()||incoming!=null||state==null||!state.menu()||
+                        pointer!=null||p.value()!=step||!Arrays.equals(state.wire(),p.data()))return;
+                var action=GalAction.parse(p.text());
+                if(!action.valid())return;
+                int x=GalAction.pixel(action.x(),GalAction.width(data)),y=GalAction.pixel(action.y(),GalAction.height(data));
+                browser.setFocus(true);
+                browser.gameInput=null;
+                try{
+                    if(action.kind()==GalAction.Kind.WHEEL)browser.sendMouseWheel(x,y,action.arg(),0);
+                    else if(action.kind()==GalAction.Kind.DOWN&&action.arg()==256&&!action.repeated())
+                        browser.executeJavaScript("window.WDStory?.key(256,true,0,false);window.WDStory?.key(256,false,0,false)",web.url,0);
+                }finally{browser.gameInput=this;}
+                return;
+            }
+            if(p.op()==PROBE||p.op()==ALIGN_PAGE||p.op()==RETRY_JUMP){
+                if(browser==null||browser.isReleased()||incoming!=null||state==null||waitForControl>0||pointer!=null||
+                        p.value()<=probe)return;
+                int previous=0;
+                if(p.op()!=PROBE){
+                    if(probe<=0||!p.text().equals(Integer.toString(probe))||
+                            !state.idlePage()||!Arrays.equals(state.wire(),p.data()))return;
+                    if(p.op()==RETRY_JUMP){
+                        if((jumpCaps&1)==0||step<=0)return;
+                    }else if(!canAdvance)return;
+                    previous=probe;
+                }
+                releaseAll();
+                int retry=p.op()==RETRY_JUMP?step:0;
+                browser.executeJavaScript("window.WDStory?.calibrate("+p.value()+","+previous+","+retry+")",web.url,0);
+                return;
+            }
             if(p.op()==SKIP_MOVIE){
                 if(browser==null || browser.isReleased() || incoming!=null || p.value()!=step
                         || state==null || !state.movie() || !Arrays.equals(p.data(),state.wire()))return;
@@ -564,17 +724,18 @@ public final class GalClient {
                 browser.executeJavaScript("window.WDStory?.skipMovie("+state.line()+","+state.column()+")",web.url,0);
                 return;
             }
-            if(p.op()==CAPTURE_ROOM||p.op()==LOAD_ROOM||p.op()==ROOM_PART){checkpoint(p);return;}
-            if(p.op()==CAUGHT_UP){failed=false;if(MC.player!=null)MC.player.displayClientMessage(Component.literal("已同步房间进度"),true);return;}
+            if(p.op()==CAPTURE_ROOM||p.op()==LOAD_ROOM||p.op()==HOT_LOAD||p.op()==ROOM_PART){checkpoint(p);return;}
+            if(p.op()==CAUGHT_UP){failed=false;calibration.hide();if(MC.player!=null)MC.player.displayClientMessage(Component.literal("已同步房间进度"),true);return;}
             if(p.op()==SYNC){
                 if(web!=null)close(false);
                 offer.with(READY,0,"").send();
                 notice("正在重新校对房间进度 · "+game.label());
                 return;
             }
-            if(p.op()!=APPLY||browser==null||browser.isReleased()||state==null||p.value()<=step)return;
-            if(p.value()!=step+1){offer.binary(STATE,step,state.wire()).send();return;}
+            if(p.op()!=APPLY||browser==null||browser.isReleased()||state==null||pointer!=null||p.value()<=step)return;
+            if(p.value()!=step+1){sendState();return;}
             GalAction a=GalAction.parse(p.text());
+            if(a.kind()==GalAction.Kind.CLICK)return; // only ticketed POINTER may inject a click
             if(a.kind()==GalAction.Kind.PICK&&(!state.voting()||a.arg()>=state.choices().size()))return;
             // A new branch can appear while the previous keyboard burst is in flight.
             // Consume its sequence numbers without sending those keys into the choice UI.
@@ -587,25 +748,25 @@ public final class GalClient {
             try{
                 int w=GalAction.width(data),h=GalAction.height(data);
                 int x=GalAction.pixel(a.x(),w),y=GalAction.pixel(a.y(),h);
-                if(a.kind()==GalAction.Kind.CLICK||a.kind()==GalAction.Kind.DOWN&&!a.repeated())
+                if(a.kind()==GalAction.Kind.DOWN&&!a.repeated())
                     browser.executeJavaScript("window.WDStory?.user("+p.value()+")",web.url,0);
                 switch(a.kind()){
                     case FAST -> {
-                        if(canAdvance)advance(p.value(),a.arg()==0?5:1,a.arg()==2||a.arg()==0&&cautious);
+                        if(canAdvance)advance(p.value(),a.arg()==0?5:a.arg()==3?2:1,a.arg()==2||a.arg()!=1&&cautious);
                         else browser.executeJavaScript("window.WDStory?.advance("+p.value()+",1)",web.url,0);
                     }
                     case NEXT -> {
+                        int expected=p.data().length==4?java.nio.ByteBuffer.wrap(p.data()).getInt():0;
                         if((jumpCaps&(1<<a.arg()))==0){
                             hint("游戏未提供这个原生跳转");
                         }else{
-                            waitForControl=p.value();controlTicks=0;
+                            waitForControl=p.value();controlTicks=0;waitingJump=true;
                             browser.executeJavaScript("window.WDStory?.user("+p.value()+");window.WDStory?.jump("
-                                    +p.value()+","+(a.arg()==1)+")",web.url,0);
+                                    +p.value()+","+(a.arg()==1)+","+expected+")",web.url,0);
                         }
                     }
                     case DOWN,UP,TYPE -> keyboard(a,p.value());
                     case WHEEL -> browser.sendMouseWheel(x,y,a.arg(),0);
-                    case CLICK -> click(x,y,a.arg());
                     case PICK -> {
                         browser.executeJavaScript("window.WDStory?.pick("+a.arg()+")",web.url,0);
                     }
@@ -630,7 +791,8 @@ public final class GalClient {
                 resetTransfer();notice("已下载并验证 · "+installed.label());
             }
         }catch(IOException ex){cancel();notice("传输失败 · "+ex.getMessage());}
-        for(Slot s:slots.values())s.tick();
+        for(Slot s:slots.values()){s.calibration.tick();s.tick();}
+        GalProgress.tickEngine();
         RemoteInput.tick(MC);
         RemoteModel.tick();
     }
@@ -638,6 +800,7 @@ public final class GalClient {
         RemoteInput.reset();
         RemoteModel.reset();
         slots.values().forEach(s->s.close(false));slots.clear();urls.clear();
+        GalProgress.clear();
         resetTransfer();listing=null;scan=null;local.clear();server.clear();indexed=false;
         GalWeb.shutdown();
     }

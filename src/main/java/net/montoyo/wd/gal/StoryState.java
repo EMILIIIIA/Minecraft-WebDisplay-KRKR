@@ -7,10 +7,22 @@ import java.util.regex.Pattern;
 /** Immutable KAG checkpoint. The ordered choices are identified by their script targets. */
 public record StoryState(String storage, String label, int line, int column, int depth,
                          Mode mode, String tag, int auto, int skip, String dialogue, String chart, List<Choice> choices) {
-    public enum Mode { RUN, INTRO, TEXT, WAIT, STOP, PAUSE, CHOICE, BLOCK }
+    public enum Mode { RUN, INTRO, TEXT, WAIT, STOP, PAUSE, CHOICE, BLOCK, MENU }
     public record Choice(String text,String storage,String target) {}
     private static final Pattern HASH=Pattern.compile("[0-9a-f]{64}");
-    public boolean stable(){return mode==Mode.INTRO||mode==Mode.WAIT||mode==Mode.STOP||mode==Mode.PAUSE||mode==Mode.CHOICE;}
+    public boolean stable(){return mode==Mode.INTRO||mode==Mode.WAIT||mode==Mode.STOP||mode==Mode.PAUSE||mode==Mode.CHOICE||menu();}
+    boolean menu(){return mode==Mode.MENU;}
+    boolean notice(){return mode==Mode.PAUSE&&tag.startsWith("wd-notice/")&&auto==0&&skip==0&&choices.isEmpty();}
+    boolean overlay(){return menu()||notice();}
+    boolean clickable(){return !voting()&&mode!=Mode.BLOCK&&!(menu()&&tag.equals("wd-transition"));}
+    // A coordinate belongs to one surface. Never reinterpret it as a button
+    // on a new page, even if the outer KAGEnv script cursor hasn't moved.
+    boolean acceptsClickFrom(StoryState before){
+        if(before==null||!clickable()||mode!=before.mode)return false;
+        if(stable()||movie()||before.movie())return equals(before);
+        return sameRoute(before)&&line==before.line&&tag.equals(before.tag)
+                &&auto==before.auto&&skip==before.skip;
+    }
     // Only explicit movie playback and movie-wait tags accept a transient skip.
     // In particular, timed text, music label waits and menu scripts are not movies.
     public boolean movie(){
@@ -25,6 +37,11 @@ public record StoryState(String storage, String label, int line, int column, int
                 && depth==other.depth && tag.equals(other.tag);
     }
     public boolean voting(){return mode==Mode.CHOICE;}
+    boolean idlePage(){return mode==Mode.WAIT&&auto==0&&skip==0&&choices.isEmpty();}
+    boolean sameRoute(StoryState other){
+        return other!=null&&storage.equals(other.storage)&&label.equals(other.label)
+                &&depth==other.depth&&chart.equals(other.chart);
+    }
     public String position(){return storage+" "+label+" "+line+":"+column+" "+chart+" "+mode+" "+dialogue.substring(0,10);}
     private static String field(String s){
         if(s.length()>256||s.chars().anyMatch(c->c<32||c==127||c==167))throw new IllegalArgumentException();

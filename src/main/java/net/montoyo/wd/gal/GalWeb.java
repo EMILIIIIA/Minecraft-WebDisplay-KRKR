@@ -94,8 +94,8 @@ final class GalWeb implements AutoCloseable {
                 exchange.sendResponseHeaders(404,-1);return;
             }
             if(file.equals("state")&&method.equals("POST")&&("http://"+authority).equals(req.getFirst("Origin"))){
-                byte[] data=exchange.getRequestBody().readNBytes(8225);
-                if(data.length>0&&data.length<=8224)view.state.accept(new String(data,StandardCharsets.UTF_8));
+                byte[] data=exchange.getRequestBody().readNBytes(8289);
+                if(data.length>0&&data.length<=8288)view.state.accept(new String(data,StandardCharsets.UTF_8));
                 exchange.sendResponseHeaders(204,-1);return;
             }
             if(!method.equals("GET")&&!method.equals("HEAD")){exchange.sendResponseHeaders(405,-1);return;}

@@ -5,6 +5,7 @@ global.wdStoryBranch = 0;
 global.wdStoryIdle = 0;
 global.wdStoryActive = 0;
 global.wdStoryApplied = 0;
+global.wdEnteredStory = false;
 global.wdStoryField = function(value) {
     return (""+value).split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
 };
@@ -23,21 +24,36 @@ global.wdStoryDialogue = function(k) {
 // The mailbox is populated by the local engine port. Neither the path nor
 // executable script can be supplied in a room command.
 global.wdRoomSerial=0;
+global.wdLoaded=0;
+global.wdColdMenu=false;
+global.wdMenuWarming=0;
+global.wdProbeId=0;
+global.wdProbePage="";
 global.wdRoomTick=function(k,mode) {
     if (mode!="WAIT" && mode!="CHOICE" && mode!="INTRO" && mode!="STOP") return 0;
     var cmd=[];
     cmd.load("file://./wd-room.txt");
     if (cmd.count<2) return 0;
     var serial=int(cmd[0]),load=int(cmd[1]);
-    if (serial<=0 || serial==global.wdRoomSerial) return 0;
-    if (load && mode!="INTRO" && mode!="STOP") return 0;
+    if (serial<=0 || serial<=global.wdRoomSerial) return 0;
+    if (load==1 && mode!="INTRO" && mode!="STOP") return 0;
     if (!load && mode!="WAIT" && mode!="CHOICE") return 0;
     global.wdRoomSerial=serial;
     var result=0;
     try {
         if (load) {
+            if(load==2 && (mode!="WAIT" || wdModal(k) || k.selectShowing ||
+               k.skipMode || k.autoMode || global.wdPages || global.wdSeeking ||
+               typeof k.loadBookMarkFromFile!="Object"))throw "not idle";
             wdResetBatch();
+            global.wdSeeking=false;
+            wdEndJump();
+            global.wdProbePage="";
+            global.wdStoryActive=0;
             k.loadBookMarkFromFile("file://./wd-room.ksd");
+            global.wdColdMenu=(load==1);
+            global.wdMenuWarming=0;
+            global.wdLoaded=serial;
             global.wdStoryLast="";
             result=2;
         } else {
@@ -103,6 +119,7 @@ global.wdEnsureMovies=function(c){
 };
 global.wdMovieOwner=void;
 global.wdControlSerial=0;
+global.wdJumpReceipt=0;
 global.wdPages=0;
 global.wdFast=false;
 global.wdHold=0;
@@ -119,23 +136,167 @@ global.wdResetBatch=function(){
     global.wdLastPage="";
     global.wdSamePage=0;
 };
+// KAG may keep the main conductor in clickWaiting while a separate script
+// owns the visible UI. Do not infer a menu from blank dialogue or a filename.
+global.wdExtra=function(k){
+    try{
+        if(typeof k.usingExtraConductor=="Integer")return k.usingExtraConductor!=0;
+        return typeof k.extraConductor=="Object" && k.extraConductor!=null &&
+            k.conductor===k.extraConductor && !(k.conductor===k.mainConductor);
+    }catch(e){return false;}
+};
+global.wdExtraBusy=function(k){
+    if(!global.wdEnteredStory || !wdExtra(k))return false;
+    try{
+        var ui=k.conductor;
+        if(typeof ui.status!="Integer")return false;
+        return ui.status!=0 && !(typeof k.inStable=="Integer" && k.inStable);
+    }catch(e){return false;}
+};
+global.wdSystemMenu=function(k){
+    if(global.wdEnteredStory && wdExtra(k))return true;
+    if(typeof k.inSystemMenu=="Integer" && k.inSystemMenu)return true;
+    if(typeof k.configShowing=="Integer" && k.configShowing)return true;
+    if(k.selectShowing)return false;
+    if(typeof k.panelModal=="Integer" && k.panelModal)return true;
+    try{if(typeof k.currentDialog=="Object" && k.currentDialog!=null && k.currentDialog.visible)return true;}catch(e){}
+    return false;
+};
 global.wdModal=function(k){
-    return (typeof k.inSystemMenu=="Integer" && k.inSystemMenu)
-        || (typeof k.transShowing=="Integer" && k.transShowing)
-        || (typeof k.panelModal=="Integer" && k.panelModal);
+    return wdSystemMenu(k) || (typeof k.transShowing=="Integer" && k.transShowing);
+};
+// Keep the ticket in every story sample. The JS digest and HTTP sender
+// may coalesce intermediate samples, so a one-shot callback is insufficient.
+global.wdPointerId=0;
+global.wdPointerPhase=0;
+global.wdPointerPolls=0;
+global.wdPointerAge=0;
+global.wdPointerMode="";
+global.wdPointerOwner=void;
+global.wdPointerHandled=0;
+// Some KAG windows expose the native mouse-up method. Observe it without
+// replacing the layer click handler or changing the original return value.
+global.wdPointerUp=function(){
+    var id=global.wdPointerId;
+    var value=this.saved(...);
+    if(global.wdPointerOwner===this.owner && id==global.wdPointerId && global.wdPointerPhase==1)
+        global.wdPointerHandled=id;
+    return value;
+};
+global.wdBindPointer=function(k){
+    if(global.wdPointerOwner===k)return;
+    if(typeof k.onMouseUp!="Object" || !(k.onMouseUp instanceof "Function"))return;
+    var ctx=%["saved"=>(k.onMouseUp incontextof k),"owner"=>k];
+    k.onMouseUp=global.wdPointerUp incontextof ctx;
+    global.wdPointerOwner=k;
+};
+global.wdPointerTick=function(k,mode){
+    var cmd=[];
+    cmd.load("file://./wd-pointer.txt");
+    if(cmd.count<2)return;
+    var id=int(cmd[0]),stage=int(cmd[1]);
+    if(id<=0 || id<global.wdPointerId)return;
+    if(id>global.wdPointerId){
+        global.wdPointerId=id;
+        global.wdPointerPhase=0;
+        global.wdPointerPolls=0;
+        global.wdPointerAge=0;
+        global.wdPointerMode="";
+    }
+    if(global.wdPointerPhase>=2)return;
+    var transition=(typeof k.transShowing=="Integer" && k.transShowing) || wdExtraBusy(k);
+    if(transition && stage==1 && global.wdPointerPhase==0){
+        // Reject an armed press instead of deferring it onto a new screen.
+        global.wdPointerPhase=4;
+        return;
+    }
+    if(stage==1){
+        if(!global.wdPointerPhase)try{wdBindPointer(k);}catch(e){}
+        global.wdPointerPhase=1;
+        return;
+    }
+    if(stage!=2 || global.wdPointerPhase!=1)return;
+    global.wdPointerAge++;
+    if(transition && global.wdPointerAge<40){
+        global.wdPointerPolls=0;
+        return;
+    }
+    // Successive native polls after mouse-up let asynchronous UI handlers
+    // release their layers. An unchanged sample is not proof of an effect.
+    if(mode!=global.wdPointerMode){
+        global.wdPointerMode=mode;
+        global.wdPointerPolls=0;
+    }
+    if(++global.wdPointerPolls>=3 || global.wdPointerAge>=10)
+        global.wdPointerPhase=global.wdPointerHandled==id?3:2;
+};
+global.wdMenuTag=function(k){
+    try{if(typeof k.currentDialog=="Object" && k.currentDialog!=null && k.currentDialog.visible)return "wd-dialog";}catch(e){}
+    if(wdExtra(k)){
+        if(wdExtraBusy(k))return "wd-transition";
+        try{
+            var ui=k.conductor;
+            return wdStoryField("wd-extra/"+ui.curStorage+"/"+ui.curLabel+"/"+ui.curLine).substr(0,240);
+        }catch(e){return "wd-extra";}
+    }
+    if(typeof k.configShowing=="Integer" && k.configShowing)return "wd-config";
+    if(typeof k.inSystemMenu=="Integer" && k.inSystemMenu)return "wd-system";
+    return "wd-panel";
+};
+// A repair is never an extra entry in the shared input journal. A single page
+// may be consumed only by the VM that observed this exact preceding wait.
+global.wdProbeTick=function(k,c,mode,dialogue,chart){
+    var cmd=[];
+    cmd.load("file://./wd-sync.txt");
+    if(cmd.count<2 || int(cmd[0])<=global.wdProbeId)return false;
+    var previous=global.wdProbeId, expected=int(cmd[1]);
+    global.wdProbeId=int(cmd[0]);
+    global.wdStoryLast="";
+    var page=global.wdProbePage;
+    global.wdProbePage="";
+    if(mode!="WAIT" || wdModal(k) || k.selectShowing || global.wdSeeking)return false;
+    wdResetBatch();
+    if(k.skipMode || k.autoMode){
+        try{
+            if(k.autoMode && typeof k.cancelAutoMode=="Object")k.cancelAutoMode();
+            else if(k.autoMode && typeof k.stopAutoMode=="Object")k.stopAutoMode();
+            if(k.skipMode && typeof k.cancelSkip=="Object")k.cancelSkip();
+            else if(k.skipMode && typeof k.stopSkipMode=="Object")k.stopSkipMode();
+        }catch(e){}
+        return true;
+    }
+    var key=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,c.lastTagName,chart,dialogue].join("\t");
+    if(cmd.count>=3 && int(cmd[2])>0){
+        // Resume NEXT only at the exact wait sampled by the preceding probe.
+        // This is never a simulated click and never chooses an option.
+        if(expected>0 && expected==previous && key==page && int(cmd[2])==global.wdControlSerial &&
+           (global.wdJumpCaps & 1)){
+            try{k.skipToStop(true);}catch(e){}
+            return true;
+        }
+        return false;
+    }
+    if(expected>0 && expected==previous && key==page && dialogue!="" && typeof k.onPrimaryClickByKey=="Object"){
+        try{k.onPrimaryClickByKey();}catch(e){}
+        return true;
+    }
+    if(!expected)global.wdProbePage=key;
+    return false;
 };
 // Only advance at a real KAG page boundary. In particular, do not force
 // skipMode from inside onPrimaryClickByKey: a page can start a transition,
 // release a layer or change conductors before that call returns.
-global.wdAdvance=function(k,c,mode,dialogue) {
-    if(mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || mode=="PAUSE" || mode=="INTRO"){
+global.wdAdvance=function(k,c,mode,dialogue,chart) {
+    if(mode=="MENU" || mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || mode=="PAUSE" || mode=="INTRO"){
         wdResetBatch();
         // An advance can arrive between the WAIT report and the next timer.
         // Acknowledge it here, without applying it to the page after a choice.
         var pending=[];
         pending.load("file://./wd-advance.txt");
-        if(pending.count>=2 && int(pending[0])>global.wdControlSerial)
+        if(pending.count>=2 && int(pending[0])>global.wdControlSerial){
             global.wdControlSerial=int(pending[0]);
+            if(int(pending[1])<0)global.wdJumpReceipt=-global.wdControlSerial;
+        }
         return 0;
     }
     if(mode!="WAIT")global.wdLastPage="";
@@ -163,12 +324,18 @@ global.wdAdvance=function(k,c,mode,dialogue) {
         global.wdControlSerial=int(cmd[0]);
         var count=int(cmd[1]);
         if(count==-1 || count==-2){
-            // Consume a one-shot room command even if the menu closed.
-            if(!wdModal(k) && (global.wdJumpCaps & -count)){
+            // A consumed serial alone does not establish that skipToStop ran.
+            // Recheck the exact KAG page sampled for this live jump.
+            global.wdJumpReceipt=-global.wdControlSerial;
+            var expected=cmd.count>2?int(cmd[2]):0;
+            var key=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,c.lastTagName,chart,dialogue].join("\t");
+            if(expected && (expected!=global.wdProbeId || key!=global.wdProbePage))return 0;
+            if(!wdModal(k) && (global.wdJumpCaps & -count))try{
                 if(count==-2)k.skipToStop(true,,,true);
                 else k.skipToStop(true);
+                global.wdJumpReceipt=global.wdControlSerial;
                 return 1;
-            }
+            }catch(e){}
             return 0;
         }
         global.wdPages=count;
@@ -231,7 +398,7 @@ global.wdLastInput=function(){
 // vote, intercept manual input or turn a scene jump into a choice jump.
 global.wdSeekTick=function(k,c,mode){
     if(!global.wdSeeking)return false;
-    if(mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || k.selectShowing ||
+    if(mode=="MENU" || mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || k.selectShowing ||
        k.autoMode || ++global.wdSeekTicks>1800 || !(global.wdMenuOwner===k) ||
        wdLastInput()!=global.wdSeekInput){
         global.wdSeeking=false;
@@ -263,6 +430,18 @@ global.wdNativeStop=function(jump,b,c,scene){
     var k=global.kag;
     if(jump && k===this.owner && !k.selectShowing && !k.skipMode && !k.autoMode &&
        (global.wdJumpCaps & (scene?2:1))){
+        // Only intercept a genuine user menu request. The room reissues this
+        // exact operation from wdAdvance after saving, inside wdInPoll.
+        if(!global.wdInPoll && k.clickWaiting && !wdModal(k)){
+            var input=[];
+            input.load("file://./wd-user.txt");
+            if(input.count && int(input[0])>0){
+                global.wdQuickSequence=int(input[0]);
+                global.wdQuickCommand=scene?4:2;
+                global.wdStoryLast="";
+                return true;
+            }
+        }
         global.wdSeeking=!scene;
         global.wdCrossMovie=false;
         global.wdSeekTicks=0;
@@ -294,20 +473,58 @@ global.wdBindStop=function(k){
         k.skipToStop=global.wdNativeStop incontextof ctx;
     }catch(e){global.wdJumpCaps=0;}
 };
-global.wdButtons=function(k){
-    // The on-screen buttons can be disabled separately from the menu.
-    // Touch only the native command layers, never proxy or choice layers.
-    if(typeof k.QuickMenu!="Object" || !k.QuickMenu.enabled)return;
-    var items=k.QuickMenu.children;
+// A cold KAG bookmark can skip the normal end-of-loading notification.
+// A disabled quick menu then passes the same click to the dialogue below.
+// Finish only that initialization, once, at the first ordinary message.
+global.wdFinishColdMenu=function(k){
+    if(global.wdMenuWarming>0){
+        global.wdMenuWarming--;
+        if(k.QuickMenu.enabled && k.QuickMenu.visible)global.wdMenuWarming=0;
+        return;
+    }
+    if(!global.wdColdMenu || k.skipMode || k.autoMode || k.selectShowing || wdModal(k))return;
+    global.wdColdMenu=false;
+    var menu=k.QuickMenu;
+    if(typeof menu!="Object" || menu==null || menu.enabled || !k.current.visible ||
+       typeof menu._forceOff!="Integer" || !menu._forceOff ||
+       typeof menu._visible!="Integer" || !menu._visible ||
+       typeof menu._hidden!="Integer" || menu._hidden || !(menu.setVisible instanceof "Function"))return;
+    // Release only the loading override. The native setter preserves user
+    // visibility, updates dependent overlays and enables hits after fading.
+    menu.setVisible(%["forceoff"=>false]);
+    global.wdMenuWarming=20;
+};
+global.wdCommandButtons=function(layer,embedded){
+    if(typeof layer!="Object" || layer==null || !layer.enabled || !layer.visible)return;
+    var items=layer.children;
+    // Some KAG message layers own the command bar directly. A lone
+    // "next" on a message layer could be an unrelated script button.
+    if(embedded){
+        var transport=false,tools=false;
+        for(var i=0;i<items.count;i++){
+            var b=items[i];
+            if(!b.visible || typeof b.onExecute!="Object")continue;
+            var n=b.name;
+            if(n=="skip" || n=="auto")transport=true;
+            if(n=="option" || n=="log" || n=="save" || n=="load")tools=true;
+            if(transport && tools)break;
+        }
+        if(!transport || !tools)return;
+    }
     for(var i=0;i<items.count;i++){
         var b=items[i];
-        if(b.enabled)continue;
+        if(b.enabled || !b.visible)continue;
         var n=b.name;
         if(n!="next" && n!="nextscn" && n!="skip" && n!="auto")continue;
         if(typeof b.onExecute!="Object")continue;
         if((n=="next" && (global.wdJumpCaps & 1)) || (n=="nextscn" && (global.wdJumpCaps & 2))
            || (n=="skip" && global.wdCanSkip) || (n=="auto" && global.wdCanAuto))b.enabled=true;
     }
+};
+global.wdButtons=function(k){
+    // Only the two native toolbar hosts. Never walk a modal or choice tree.
+    try{wdCommandButtons(k.QuickMenu,false);}catch(e){}
+    try{wdCommandButtons(k.current,true);}catch(e){}
 };
 // A real, ordered click can invoke a KAG shortcut through a menu, a
 // quick-menu action or an input binding. Use the room's clock for it.
@@ -396,6 +613,24 @@ global.wdHoverTick=function(k,mode){
     if(x<0 || y<0 || x>=k.primaryLayer.width || y>=k.primaryLayer.height)return;
     k.onMouseMove(x,y,0);
 };
+// A script can stop native choice seeking for an informational panel.
+// Acknowledge nothing here. Identify only a single visible OK control.
+global.wdPauseTag=function(k,tag){
+    try{
+        if(!k.panelShowing || k.selectShowing || k.clickWaiting || wdModal(k))return tag;
+        var panel=k.panelLayer;
+        if(!panel.visible || !panel.enabled)return tag;
+        var parts=panel.children,found=false;
+        for(var i=0;i<parts.count;i++){
+            var b=parts[i];
+            if(!b.visible || !b.enabled)continue;
+            if(found || b.name!="ok")return tag;
+            found=true;
+        }
+        if(found)return "wd-notice/"+tag.substr(0,240);
+    }catch(e){}
+    return tag;
+};
 global.wdStoryOnce = function() {
     try {
         var k=global.kag, c=k.mainConductor;
@@ -403,7 +638,13 @@ global.wdStoryOnce = function() {
         var mode="RUN", dialogue="", choices=[], chart="";
         try { chart=wdStoryField(global.f.currentChartPos); } catch(e) {}
         if (!k.selectShowing) global.wdStoryActive=0;
-        if (k.selectShowing) {
+        // Do not mistake the initial title screen for a settings overlay.
+        // A cold restore must still be able to observe INTRO or STOP.
+        if (global.wdEnteredStory && wdSystemMenu(k)) {
+            mode="MENU";
+        } else if (global.wdEnteredStory && typeof k.transShowing=="Integer" && k.transShowing) {
+            mode="RUN";
+        } else if (k.selectShowing) {
             var layer=k.selectLayer, buttons=layer.selects;
             mode="BLOCK";
             if (layer.visible && layer.enabled && buttons.count>0 && buttons.count<=16) {
@@ -433,10 +674,12 @@ global.wdStoryOnce = function() {
                             }
                         }
                     }
+                    global.wdEnteredStory=true;
                     mode="CHOICE";
                 }
             }
         } else if (k.clickWaiting) {
+            global.wdEnteredStory=true;
             mode="WAIT";
             try { dialogue=wdStoryDialogue(k); } catch (e) {}
         } else if (c.status==0 && c.lastTagName=="s") mode="STOP";
@@ -444,11 +687,16 @@ global.wdStoryOnce = function() {
         else if (!k.skipMode && (c.lastTagName=="sysvoice" || c.lastTagName=="wbl")) mode="INTRO";
         else if (c.lastTagName=="ch" && !k.skipMode) mode="TEXT";
         wdJumpTick(k);
-        if(mode=="WAIT"){try{wdRegisterShortcuts(k);}catch(e){}}
+        if(mode=="WAIT"){
+            try{wdFinishColdMenu(k);}catch(e){}
+            if(global.wdMenuWarming>0)mode="RUN";
+            else try{wdRegisterShortcuts(k);}catch(e){}
+        }
         try{if(wdSeekTick(k,c,mode))return;}catch(e){global.wdSeeking=false;}
         if (wdRoomTick(k,mode)) return;
+        if (wdProbeTick(k,c,mode,dialogue,chart)) return;
         try { if(wdOpeningTick(k,c,mode))return; } catch(e) { global.wdOpening=false; }
-        if (wdAdvance(k,c,mode,dialogue)) {
+        if (wdAdvance(k,c,mode,dialogue,chart)) {
             // A synchronous callback may already have replaced the scene.
             // Never dereference the previous conductor after that handoff.
             if(!(global.kag===k) || !(k.mainConductor===c)){
@@ -457,10 +705,14 @@ global.wdStoryOnce = function() {
             }
             mode="RUN";
         }
+        wdPointerTick(k,mode);
+        var tag=mode=="MENU"?wdMenuTag(k):wdStoryField(c.lastTagName);
+        if(mode=="PAUSE")tag=wdPauseTag(k,tag);
         var data=[wdStoryField(c.curStorage),wdStoryField(c.curLabel),c.curLine,c.curPos,
-                  c.callStackDepth,mode,wdStoryField(c.lastTagName),int(k.autoMode),int(k.skipMode),dialogue,chart,global.wdStoryBranch,
+                  c.callStackDepth,mode,tag,int(k.autoMode),int(k.skipMode),dialogue,chart,global.wdStoryBranch,
                   int(typeof k.onPrimaryClickByKey=="Object"),global.wdControlSerial,
-                  global.wdQuickSequence,global.wdQuickCommand,global.wdJumpCaps];
+                   global.wdQuickSequence,global.wdQuickCommand,global.wdJumpCaps,global.wdProbeId,global.wdLoaded,
+                   global.wdPointerId,global.wdPointerPhase,global.wdJumpReceipt];
         for (var j=0; j<choices.count; j++) data.add(choices[j]);
         var key=data.join("\t");
         // Repeat a static state locally every ~2s. A Java render tick

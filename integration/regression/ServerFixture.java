@@ -22,6 +22,15 @@ public final class ServerFixture {
     long boot;
     boolean away;
     boolean placed,guestReady,stopping,rebuild;
+    final boolean trio=Boolean.getBoolean("wdtest.trio");
+    boolean thirdReady;
+    void equip(net.minecraft.server.level.ServerPlayer p){
+        var inv=p.getInventory();
+        inv.selected=0;
+        inv.setItem(0,net.minecraft.world.item.ItemStack.EMPTY);
+        inv.setItem(1,new net.minecraft.world.item.ItemStack(net.montoyo.wd.registry.ItemRegistry.LASER_POINTER.get()));
+        p.inventoryMenu.broadcastChanges();
+    }
     BlockPos wall;
     public ServerFixture(){
         NeoForge.EVENT_BUS.addListener(this::started);
@@ -89,6 +98,7 @@ public final class ServerFixture {
                     mark("wall",wall.asLong());
                 }
                 host.teleportTo(wall.getX()+1.,wall.getY(),wall.getZ()+4.);
+                if(trio)equip(host);
                 placed=true;mark("wall-"+phase,wall);
             }
             if(guest!=null && guest.tickCount>=20&&!guestReady){
@@ -98,7 +108,16 @@ public final class ServerFixture {
                 }
                 guest.setGameMode(net.minecraft.world.level.GameType.ADVENTURE);
                 guest.teleportTo(wall.getX()+3.,wall.getY(),wall.getZ()+4.);
+                if(trio)equip(guest);
                 guestReady=true;mark("guest-"+phase,guest.getUUID());
+            }
+            if(trio&&!thirdReady){
+                var third=s.getPlayerList().getPlayerByName("WDThird");
+                if(third!=null&&third.tickCount>=20){
+                    third.setGameMode(net.minecraft.world.level.GameType.ADVENTURE);
+                    third.teleportTo(wall.getX()+2.,wall.getY(),wall.getZ()+5.);
+                    equip(third);thirdReady=true;mark("third-"+phase,third.getUUID());
+                }
             }
             if(Files.exists(dir.resolve("check-remote-"+phase)) && !Files.exists(dir.resolve("protected-"+phase))){
                 host.setGameMode(net.minecraft.world.level.GameType.CREATIVE);

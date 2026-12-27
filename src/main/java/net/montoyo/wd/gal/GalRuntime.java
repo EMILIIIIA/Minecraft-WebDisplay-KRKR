@@ -31,21 +31,35 @@ final class GalRuntime {
     }
     static final int ATTEMPTS = 4;
     private static final String SHA = "be071f45c31ffe5f850d98e0241ca9ff2d7c5187abf4afb043ad8cab42aa0a7d";
-    private static final int SIZE = 22_666_739;
-    private static CompletableFuture<Path> current;
+    static final int SIZE = 22_666_739;
+    enum Phase { CONNECT, DOWNLOAD, VERIFY, DONE, FAILED }
+    record Progress(Source source,int attempt,Phase phase,int bytes,long started) {}
+    // Only the IO worker writes progress. The client tick samples it once for all screens.
+    static final class Task {
+        volatile Progress progress;
+        final CompletableFuture<Path> future=CompletableFuture.supplyAsync(this::run,GalLibrary.IO);
+        private Path run(){
+            try{
+                Path path=install(GalLibrary.root(),(src,no)->
+                        progress=new Progress(src,no,Phase.CONNECT,0,System.nanoTime()),this);
+                update(Phase.DONE,SIZE);
+                return path;
+            }catch(IOException|RuntimeException e){
+                if(progress!=null)update(Phase.FAILED,progress.bytes);
+                throw new CompletionException(e);
+            }
+        }
+        void update(Phase phase,int bytes){
+            Progress p=progress;
+            if(p!=null)progress=new Progress(p.source,p.attempt,phase,bytes,p.started);
+        }
+    }
+    private static Task current;
     private GalRuntime() {}
 
     // Concurrent screens share a single check and a single download. A manual retry may start a new one.
-    static synchronized CompletableFuture<Path> prepare(BiConsumer<Source, Integer> onDownload) {
-        if (current == null || current.isDone()) {
-            current = CompletableFuture.supplyAsync(() -> {
-                try {
-                    return install(GalLibrary.root(), onDownload);
-                } catch (IOException e) {
-                    throw new CompletionException(e);
-                }
-            }, GalLibrary.IO);
-        }
+    static synchronized Task prepare() {
+        if (current == null || current.future.isDone()) current=new Task();
         return current;
     }
 
@@ -58,6 +72,10 @@ final class GalRuntime {
     }
 
     static Path install(Path library, BiConsumer<Source, Integer> onDownload) throws IOException {
+        return install(library,onDownload,null);
+    }
+
+    private static Path install(Path library, BiConsumer<Source, Integer> onDownload,Task task) throws IOException {
         Path engine = cacheFile(library);
         Path dir = engine.getParent();
         Files.createDirectories(dir);
@@ -69,7 +87,7 @@ final class GalRuntime {
             Source source = attempt % 2 == 1 ? Source.BUILD : Source.MAIN;
             onDownload.accept(source, attempt);
             try {
-                download(engine, source, attempt <= 2);
+                download(engine, source, attempt <= 2,task);
                 return engine;
             } catch (IOException ex) {
                 System.getLogger(GalRuntime.class.getName()).log(System.Logger.Level.WARNING,
@@ -86,7 +104,7 @@ final class GalRuntime {
         }
     }
 
-    private static void download(Path engine, Source source, boolean gzip) throws IOException {
+    private static void download(Path engine, Source source, boolean gzip,Task task) throws IOException {
         Path tmp = Files.createTempFile(engine.getParent(), "index-", ".part");
         try {
             var conn = (HttpsURLConnection) source.url.toURL().openConnection();
@@ -108,12 +126,14 @@ final class GalRuntime {
                         received += n;
                         if (received > SIZE) throw new IOException("KRKR 文件超出预期长度");
                         out.write(block, 0, n);
+                        if(task!=null)task.update(Phase.DOWNLOAD,received);
                     }
                     if (received != SIZE) throw new IOException("KRKR 下载不完整 (" + received + "/" + SIZE + ")");
                 }
             } finally {
                 conn.disconnect();
             }
+            if(task!=null)task.update(Phase.VERIFY,SIZE);
             if (!verified(tmp)) throw new IOException("KRKR 文件校验失败");
             try {
                 Files.move(tmp, engine, ATOMIC_MOVE, REPLACE_EXISTING);

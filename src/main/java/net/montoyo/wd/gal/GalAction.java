@@ -29,7 +29,7 @@ record GalAction(Kind kind,int x,int y,int arg) {
             case WHEEL -> arg!=0&&arg>=-10&&arg<=10;
             case TYPE -> arg>=32&&arg<=65535&&x==0&&y<=255;
             case UP,DOWN -> arg>=32&&arg<=348&&y<=255;
-            case FAST -> x==0&&y==0&&arg>=0&&arg<=2; // batch, auto, cautious
+            case FAST -> x==0&&y==0&&arg>=0&&arg<=3; // five, auto, cautious, two
             case NEXT -> x==0&&y==0&&(arg==0||arg==1); // native choice / scene
             case PICK -> arg>=0&&arg<16;
         };

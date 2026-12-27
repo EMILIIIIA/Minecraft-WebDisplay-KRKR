@@ -7,6 +7,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
 import java.util.zip.DeflaterOutputStream;
 
 /** Synthetic fixtures only. No game, browser, or Minecraft world required. */
@@ -59,7 +61,72 @@ public final class RoomBookmarkChecks {
         check(ScreenRange.unload(4,3,56,32)==64);
         check(ScreenRange.unload(4,3,56,65)==71);
     }
+    private static void expectWait(VoteRound vote,List<UUID> voters,int from,int until){
+        for(int t=from;t<until;t++){
+            if(vote.tick(t,voters)!=VoteRound.Status.WAIT)
+                throw new AssertionError("Voting ended early at "+t+", expected "+until);
+        }
+    }
+    private static void voteChecks(){
+        var a=new UUID(0,1);
+        var b=new UUID(0,2);
+        var owner=new UUID(0,3);
+        var both=List.of(a,b);
+        var vote=new VoteRound();
+        vote.cast(a,1);
+        vote.cast(b,1);
+        vote.cast(a,2);
+        vote.cast(b,1); // Identical command must not move B behind A.
+        check(vote.tick(1,both)==VoteRound.Status.TALLY);
+        check(vote.tally(2,owner,false).isEmpty());
+        check(vote.tally(2,owner,true).orElseThrow().equals(new VoteRound.Result(1,1)));
+        check(vote.tally(2,a,true).orElseThrow().option()==2);
+
+        vote.saveFailed(1);
+        vote.cast(b,2);
+        expectWait(vote,both,2,41);
+        check(vote.tick(41,both)==VoteRound.Status.TALLY);
+        check(vote.tally(2,owner,false).orElseThrow().equals(new VoteRound.Result(2,2)));
+
+        vote=new VoteRound();
+        vote.cast(a,2);
+        vote.cast(b,1);
+        vote.suspend(a,0);
+        expectWait(vote,List.of(b),1,200);
+        check(vote.hasVote(a)&&vote.seconds()==30);
+        check(vote.tick(200,both)==VoteRound.Status.TALLY);
+        check(vote.tally(2,owner,false).isEmpty());
+
+        vote=new VoteRound();
+        vote.cast(a,2);
+        vote.suspend(a,0);
+        check(vote.tick(200,List.of(b))==VoteRound.Status.WAIT);
+        check(!vote.hasVote(a));
+        vote.cast(b,1);
+        expectWait(vote,List.of(b),201,799);
+        check(vote.tick(799,List.of(b))==VoteRound.Status.TALLY);
+        check(vote.tally(2,owner,false).orElseThrow().equals(new VoteRound.Result(1,1)));
+
+        vote=new VoteRound();
+        expectWait(vote,both,1,600);
+        check(vote.tick(600,both)==VoteRound.Status.REMIND);
+        check(vote.seconds()==30);
+    }
     public static void main(String[] args)throws Exception{
+        voteChecks();
+        var frames="3284@0x153e15,6856@0x379d1a,19431@0xa21285";
+        check(WasmTrap.parse("TRAP:table:"+frames+":main").equals(new WasmTrap("table",frames,"main")));
+        check(WasmTrap.parse("TRAP:signature::worker").equals(new WasmTrap("signature","","worker")));
+        check(WasmTrap.parse("TRAP:unreachable:"+frames).thread().equals("unknown"));
+        check(WasmTrap.parse("TRAP:table:"+frames).frames().equals(frames));
+        var maxFrame="12345678@0x123456789ABC";
+        var full=(maxFrame+",").repeat(7)+maxFrame;
+        check(WasmTrap.parse("TRAP:signature:"+full+":worker").frames().equals(full));
+        var unknown=new WasmTrap("other","","unknown");
+        for(String invalid:new String[]{"TRAP","TRAP:table:https://example.invalid/","TRAP:table:1@0x1\nspoof",
+                "TRAP:table:1@0x1:worker:main","TRAP:signature:123456789@0x0","TRAP:table:0@0x0,",
+                "TRAP:table:"+"1@0x0,".repeat(8)+"1@0x0","TRAP:table:"+"9".repeat(256)})
+            check(WasmTrap.parse(invalid).equals(unknown));
         screenRangeChecks();
         var toChoice=GalAction.parse("NEXT,0,0,0");
         var toScene=GalAction.parse("NEXT,0,0,1");
@@ -95,11 +162,20 @@ public final class RoomBookmarkChecks {
         invalid(encode("(const) %[\"a\" => someFunction()]",false));
         var pause=StoryState.parse(BASE.replace("WAIT","PAUSE"));
         check(pause.stable()&&!RoomBookmark.savable(pause));
+        var notice=StoryState.parse(BASE.replace("WAIT\tp","PAUSE\twd-notice/info"));
+        check(notice.notice()&&notice.clickable()&&!RoomBookmark.savable(notice));
+        check(!pause.notice()&&!WAIT.notice());
+        check(notice.overlay()&&!pause.overlay()&&!WAIT.overlay());
+        check(!notice.acceptsClickFrom(pause)&&!pause.acceptsClickFrom(notice));
+        check(!StoryState.parse(BASE.replace("WAIT\tp","MENU\twd-notice/info")).notice());
+        check(!StoryState.parse(BASE.replace("WAIT\tp\t0","PAUSE\twd-notice/info\t1")).notice());
+        check(!StoryState.parse(BASE.replace("WAIT\tp\t0\t0","PAUSE\twd-notice/info\t0\t1")).notice());
         reject(()->new RoomBookmark(pause,zip));
         reject(()->new RoomBookmark(StoryState.parse(BASE.replace("\tp\t0\t0\t","\tp\t0\t1\t")),plain));
         String select=BASE.replace("WAIT","CHOICE");
         reject(()->StoryState.parse(select));
         var choice=StoryState.parse(select+"\tA\tstory.ks\t*a\tB\tstory.ks\t*b");
+        check(!choice.notice());
         check(choice.choices().size()==2 && RoomBookmark.savable(choice));
         check(StoryState.parse(new String(choice.wire(),StandardCharsets.UTF_8)).equals(choice));
         String opening=BASE.replace("WAIT\tp","RUN\tsysmovie");

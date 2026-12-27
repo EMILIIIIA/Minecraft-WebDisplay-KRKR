@@ -31,6 +31,7 @@ public final class Peer {
     private static final String SUFFIX="2".equals(PH)?"":"-"+PH;
     private static final String ROLE=System.getProperty("wdtest.peer");
     private static final boolean HOST="host".equals(System.getProperty("wdtest.peer"));
+    private static final boolean TRIO=Boolean.getBoolean("wdtest.trio");
     private static final Path DIR=Path.of(System.getProperty("wdtest.signals"));
     private static final BlockSide FACE=BlockSide.SOUTH;
     private static void log(String str){System.out.println("WD_TEST "+System.currentTimeMillis()+" "+str);}
@@ -61,11 +62,25 @@ public final class Peer {
             counts.merge((inbound?"rx-":"tx-")+p.op(),1,Integer::sum);
             if(p.op()==net.montoyo.wd.gal.GalPacket.Op.STATE){
                 maxState=Math.max(maxState,p.data().length);
-                if(!p.text().isEmpty()||p.data().length>8192)unexpected=true;
+                if(inbound||!p.text().matches("[0-9]{1,10}")||p.data().length==0||p.data().length>8192)unexpected=true;
             }else{
                 switch(p.op()){
                     case READY -> {log("READY "+p.value());if(p.value()==2)active=System.nanoTime();}
-                    case LOAD_ROOM -> {load=System.nanoTime();bytes=0;tail=0;}
+                    case LOAD_ROOM, HOT_LOAD -> {load=System.nanoTime();bytes=0;tail=0;}
+                    case POINTER, POINTER_ACK -> {
+                        boolean dispatch=p.op()==net.montoyo.wd.gal.GalPacket.Op.POINTER;
+                        if(inbound!=dispatch||p.data().length==0||p.data().length>8192)unexpected=true;
+                        if(dispatch&&load>0)tail++;
+                        log("protocol "+p.op()+" "+p.value()+" "+p.text());
+                    }
+                    case INPUT -> {
+                        boolean click=p.text().startsWith("CLICK,");
+                        if(inbound||p.data().length>8192||click!=(p.data().length>0))unexpected=true;
+                        log("protocol INPUT "+p.value());
+                    }
+                    case MENU_INPUT, ALIGN_PAGE, RETRY_JUMP -> {
+                        if(!inbound||p.data().length==0||p.data().length>8192)unexpected=true;
+                    }
                     case ROOM_PART -> {if(inbound)bytes+=p.data().length;else saved++;}
                     case ROOM_OK -> {restored++;ack=System.nanoTime();}
                     case ROOM_FAIL -> {failed++;error=p.text();log("ROOM_FAIL "+error);}
@@ -76,7 +91,7 @@ public final class Peer {
                             " tailMs="+((now-ack)/1000000)+" actions="+tail+" bytes="+bytes);
                         load=0;
                     }
-                    case INPUT, KEY, LEAVE, SYNC, ENTRY, END, START -> log("protocol "+p.op()+" "+p.value());
+                    case KEY, LEAVE, SYNC, ENTRY, END, START -> log("protocol "+p.op()+" "+p.value());
                     case CAPTURE_ROOM -> {captures++;log("capture");}
                     case ERROR -> {error=p.text(); log("ERROR "+error);}
                     case INFO -> log("info "+p.text());
@@ -193,6 +208,67 @@ public final class Peer {
         browser.executeJavaScript(script.replace("SEED",Boolean.toString(seed)),browser.getURL(),0);
     }
 
+    private int burst,interval,delay,px,py,followX,followY,followTicks;
+    private boolean laser;
+    private String invitation="";
+    private void aim(Minecraft mc,ScreenBlockEntity panel,int x,int y){
+        var pos=panel.getBlockPos();
+        var point=new net.minecraft.world.phys.Vec3(pos.getX()+.125+3.75*(x+.5)/640,
+                pos.getY()+2.875-2.75*(y+.5)/360,pos.getZ()+1);
+        mc.player.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,point);
+        mc.player.xRotO=mc.player.getXRot();mc.player.yRotO=mc.player.getYRot();
+        mc.hitResult=net.montoyo.wd.client.ClientProxy.raycast(64);
+    }
+    void use(Minecraft mc,ScreenBlockEntity panel,int x,int y,boolean pen){
+        mc.player.getInventory().selected=pen?1:0;
+        mc.getConnection().send(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(pen?1:0));
+        aim(mc,panel,x,y);
+        var hit=(net.minecraft.world.phys.BlockHitResult)mc.hitResult;
+        var pixel=panel.pointerPixel(FACE,hit.getLocation());
+        boolean focus=mc.isWindowActive();
+        try{
+            if(pen){
+                // Background test windows have no OS focus. Exercise the same
+                // capture/trace/release entry as a focused player's two edges.
+                if(!focus)mc.setWindowActive(true);
+                boolean down=net.montoyo.wd.client.LaserPointerInput.handleButton(mc,0,1);
+                boolean up=net.montoyo.wd.client.LaserPointerInput.handleButton(mc,0,0);
+                log("laser "+x+","+y+" hit="+pixel+" edges="+down+"/"+up);
+            }else{
+                if(!mc.player.getMainHandItem().isEmpty())throw new AssertionError("hand not empty");
+                var result=mc.gameMode.useItemOn(mc.player,net.minecraft.world.InteractionHand.MAIN_HAND,hit);
+                log("hand "+x+","+y+" hit="+pixel+" use="+result);
+            }
+        }finally{if(pen&&!focus)mc.setWindowActive(false);}
+    }
+    void monitor(Minecraft mc,ScreenBlockEntity panel)throws Exception{
+        var field=mc.gui.getChat().getClass().getDeclaredField("allMessages");
+        field.setAccessible(true);
+        outer:for(var item:(java.util.List<?>)field.get(mc.gui.getChat())){
+            var msg=(net.minecraft.client.GuiMessage)item;
+            for(var part:msg.content().getSiblings()){
+                var event=part.getStyle().getClickEvent();
+                if(event==null||!event.getValue().startsWith("/wdvote "))continue;
+                String ballot=event.getValue().split(" ")[1];
+                if(!ballot.equals(invitation)){
+                    invitation=ballot;log("INVITE "+ballot);
+                    Files.writeString(DIR.resolve("invite-"+ROLE),ballot);
+                }
+                break outer;
+            }
+        }
+        if(burst>0&&delay--<=0){
+            do{use(mc,panel,px,py,laser);burst--;}while(interval==0&&burst>0);
+            delay=interval-1;
+        }
+        if(followTicks>0&&browser!=null){
+            followTicks--;
+            if(browser.storyState!=null&&browser.storyState.mode()==StoryState.Mode.WAIT){
+                log("immediate next remaining="+followTicks);
+                use(mc,panel,followX,followY,laser);followTicks=0;
+            }
+        }
+    }
     void probe(Minecraft mc,ScreenBlockEntity panel)throws Exception{
         var data=panel.getScreen(FACE);
         if(data.browser instanceof WDClientBrowser wd&&wd.gameInput!=null&&wd!=browser){
@@ -211,6 +287,7 @@ public final class Peer {
                 if(s.stable()||frames%80==0)log("state "+s.position()+" "+s.tag()+" choices="+s.choices().size());
             }
         }
+        if(TRIO)monitor(mc,panel);
         String f="cmd-"+PH+"-"+ROLE+"-"+(command+1);
         if(!sent(f))return;
         String cmd=read(f); if(cmd.isEmpty())return;
@@ -218,10 +295,71 @@ public final class Peer {
         log("command "+command+" "+cmd);
         var s=browser==null?null:browser.storyState;
         switch(a[0]){
+            case "freshProfile" -> {
+                // Only the isolated fixture can rotate its loopback origin. Keep
+                // the old IndexedDB intact, like another player joining instead.
+                Path run=DIR.toAbsolutePath().getParent().resolve(ROLE).resolve("run");
+                check(TRIO&&Files.isSameFile(run,mc.gameDirectory.toPath()),"not the test profile");
+                check(browser!=null&&browser.hasClosed(),"stop the room before rotating origin");
+                Class<?> web=Class.forName("net.montoyo.wd.gal.GalWeb");
+                var views=web.getDeclaredField("views");views.setAccessible(true);
+                check(((java.util.Map<?,?>)views.get(null)).isEmpty(),"active Gal view");
+                var shutdown=web.getDeclaredMethod("shutdown");shutdown.setAccessible(true);shutdown.invoke(null);
+                Files.writeString(run.resolve("config/webdisplay-krkr/.port"),"0");
+                log("fresh origin ready");
+            }
+            case "missOne" -> {
+                // Keep the browser edges visible to the protocol, but let one
+                // VM miss both SDL events, like an overlay still in transition.
+                browser.executeJavaScript("""
+                    for(const type of ['mousedown','mouseup']){
+                      window.addEventListener(type,e=>e.stopImmediatePropagation(),{capture:true,once:true});
+                    }
+                    document.title='wdtest/drop-once/'+Date.now();
+                    """,browser.getURL(),0);
+            }
+            case "warm" -> {
+                laser=a[1].equals("laser");
+                mc.player.getInventory().selected=laser?1:0;
+                mc.getConnection().send(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(laser?1:0));
+                aim(mc,panel,Integer.parseInt(a[2]),Integer.parseInt(a[3]));
+            }
+            case "hand","laser","returnHand","returnLaser" -> {
+                laser=a[0].toLowerCase(java.util.Locale.ROOT).endsWith("laser");
+                px=Integer.parseInt(a[1]);py=Integer.parseInt(a[2]);
+                if(a[0].startsWith("return")){
+                    use(mc,panel,px,py,laser);followX=Integer.parseInt(a[3]);followY=Integer.parseInt(a[4]);followTicks=80;
+                }else{burst=a.length>3?Integer.parseInt(a[3]):1;interval=a.length>4?Integer.parseInt(a[4]):1;delay=0;}
+            }
+            case "surface" -> {
+                int original=org.lwjgl.opengl.GL11.glGetInteger(32873);
+                try(var image=new com.mojang.blaze3d.platform.NativeImage(640,360,false)){
+                    com.mojang.blaze3d.systems.RenderSystem.bindTexture(browser.getRenderer().getTextureID());
+                    image.downloadTexture(0,true);
+                    image.writeToFile(DIR.resolve("surface-"+ROLE+"-"+a[1]+".png"));
+                }finally{com.mojang.blaze3d.systems.RenderSystem.bindTexture(original);}
+            }
+            case "clearHand" -> {mc.player.getInventory().selected=0;mc.getConnection().send(new net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket(0));}
             case "snapshot" -> snap(mc,a[1]);
             case "inspect" -> inspect();
             // Exercise the local error listener through the test browser only.
             case "fault" -> browser.executeJavaScript("window.dispatchEvent(new ErrorEvent('error',{error:new WebAssembly.RuntimeError('test fault')}))",browser.getURL(),0);
+            case "workerFault","workerNoise" -> {
+                check(TRIO&&browser!=null&&!browser.hasClosed(),"no fixture player");
+                // Mirror the generated pthread handler that rethrows the event
+                // from a real Worker, without touching the game or its threads.
+                browser.executeJavaScript("""
+                    (()=>{
+                      const url=URL.createObjectURL(new Blob(["throw new FAULT_KIND"],{type:'text/javascript'}));
+                      const worker=new Worker(url,{name:'em-pthread'});
+                      worker.onerror=e=>{
+                        console.error('fixture Worker error',e.message,e.error?.name);
+                        URL.revokeObjectURL(url);worker.terminate();throw e
+                      };
+                    })()
+                    """.replace("FAULT_KIND",a[0].equals("workerFault")?
+                    "WebAssembly.RuntimeError('function signature mismatch')":"TypeError('fixture control')"),browser.getURL(),0);
+            }
             case "recover" -> log("recover "+click(mc,"恢复"));
             case "pin" -> log("pin "+click(mc,"固定当前档"));
             case "rejoin" -> log("rejoin "+click(mc,"仅重连我"));
@@ -390,7 +528,8 @@ public final class Peer {
                     if(ticks<20||mc.getOverlay()!=null||mc.screen!=null)return;
                     mc.player.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
                         net.montoyo.wd.compat.ScreenSpace.center(wall,FACE,data));
-                    if(!HOST){signal("at-screen-"+PH);stage=7;ticks=0;return;}
+                    if(!HOST){signal(TRIO?"at-screen-"+ROLE:"at-screen-"+PH);stage=7;ticks=0;return;}
+                    if(TRIO&&(!sent("at-screen-guest")||!sent("at-screen-third")))return;
                     mc.setScreen(new GalMenu(null,panel,FACE));
                     if(RESUME||sent("installed-host")){stage=6;ticks=0;return;}
                 }
@@ -402,7 +541,7 @@ public final class Peer {
                 }
                 case 6 -> {
                     if(ticks<30)return;
-                    if(!(RESUME?click(mc,"继续"):click(mc,"启动"))){
+                    if(!(RESUME?click(mc,"继续"):click(mc,"启动")||TRIO&&click(mc,"新开局"))){
                         if(RESUME&&ticks>=230){
                             log("resume missing: leaving menu open");stage=7;ticks=0;
                         }

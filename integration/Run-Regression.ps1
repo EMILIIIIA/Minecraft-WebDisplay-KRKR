@@ -1,18 +1,20 @@
 # Each invocation launches one JVM. Keep Round the same for all three roles, including the restart.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('server','host','guest')][string]$Role,
+    [Parameter(Mandatory)][ValidateSet('server','host','guest','third')][string]$Role,
     [Parameter(Mandatory)][ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$Round,
     [ValidateSet(1,2,3,4)][int]$Phase=1,
     [string]$Libraries,
     [string]$GalPackage,
     [string]$WebDisplaysJar,
     [switch]$Preinstalled,
+    [switch]$Trio,
+    [string]$EngineFile,
     [switch]$Offline
 )
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
-if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.5.2.jar' }
+if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.0.jar' }
 $base=Join-Path $PSScriptRoot "run\dedicated\$Round"
 $signals=Join-Path $base 'signals'
 $test=Join-Path $base $Role
@@ -22,6 +24,8 @@ $library=Join-Path $run 'config\webdisplay-krkr'
 $java=Join-Path $test 'src\main\java\krkrcraft\test'
 $meta=Join-Path $test 'src\main\resources\META-INF'
 $server=$Role -eq 'server'
+if($Role -eq 'third' -and !$Trio){ throw 'Third client requires -Trio' }
+$players=if($Trio){3}else{2}
 if($Phase -gt 1 -and !(Test-Path -LiteralPath "$signals\halt-$($Phase-1)")){throw 'Previous phase has not stopped yet'}
 foreach($d in @($signals,$mods,$library,$java,$meta)){[IO.Directory]::CreateDirectory($d)|Out-Null}
 if ($server -and $Phase -eq 1 -and !(Test-Path -LiteralPath "$signals\port")) {
@@ -44,7 +48,7 @@ difficulty=peaceful
 spawn-protection=0
 view-distance=4
 simulation-distance=4
-max-players=2
+max-players=$players
 spawn-monsters=false
 "@)
 }
@@ -69,12 +73,17 @@ if ($server) {
     $task='runServer'
 }else{
     Copy-Item -LiteralPath "$PSScriptRoot\regression\Peer.java" -Destination $java
+    if ($EngineFile) {
+        [IO.Directory]::CreateDirectory("$library\.runtime")|Out-Null
+        Copy-Item -LiteralPath $EngineFile -Destination "$library\.runtime\index.wasm"
+    }
     $task='runClient'
 }
 if(!(Test-Path -LiteralPath "$run\config\webdisplays_common.toml")){
     [IO.File]::WriteAllLines("$run\config\webdisplays_common.toml",@('[mini_server]','miniserv_port = 0'))
 }
 $opts=@('-p',$test,'--console','plain',"-Ppeer=$Role","-Pround=$Phase","-Psignals=$signals")
+if($Trio){$opts+=@('-Ptrio=true','--max-workers=2')}
 if(!$server){ $opts+="-PtestLibraries=$Libraries" }
 if($Offline){ $opts+='--offline' }
 $log=Join-Path $test "phase-$Phase.log"
