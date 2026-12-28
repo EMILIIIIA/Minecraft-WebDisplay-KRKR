@@ -9,6 +9,7 @@ src/main/resources/krkr/*.tjs text eol=lf
 src/main/resources/krkr/*.html text eol=lf
 src/main/resources/krkr/LICENSE-* -text
 engine-patches/*.patch text eol=lf
+LICENSES/Kirikiroid2-Web-Dependencies.txt text eol=lf
 gradlew text eol=lf
 gradlew.bat text eol=crlf
 *.bin binary
