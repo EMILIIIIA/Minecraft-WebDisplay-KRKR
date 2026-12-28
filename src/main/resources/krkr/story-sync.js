@@ -30,7 +30,16 @@
   }
   // Install before the SDL and OpenAL contexts are created. Preserve the game's
   // own mixer levels by routing just the final connection through a master gain.
-  const masters = new Map();
+  // Keep the destination lookup weak. Volume updates should never be the
+  // only reason an abandoned Web Audio graph remains alive.
+  const masters = new WeakMap(), volumeGains = new Set();
+  function refreshVolume() {
+    for(const ref of volumeGains) {
+      const gain=ref.deref();
+      if(!gain || gain.context.state==='closed') volumeGains.delete(ref);
+      else gain.gain.value=level;
+    }
+  }
   let level = Math.max(0,Math.min(100,Number(new URL(location.href).searchParams.get('wdVolume') ?? 100))) / 100;
   if (!Number.isFinite(level)) level=1;
   if (window.AudioNode && window.AudioDestinationNode) {
@@ -43,8 +52,14 @@
         master.gain.value=level;
         link.call(master,dest);
         masters.set(dest,master);
+        refreshVolume();
+        const ref=typeof WeakRef==='function'?new WeakRef(master):{deref:()=>master};
+        volumeGains.add(ref);
         this.context.addEventListener('statechange',()=>{
-          if (dest.context.state==='closed') masters.delete(dest);
+          if (dest.context.state==='closed') {
+            masters.delete(dest);
+            volumeGains.delete(ref);
+          }
         });
       }
       link.call(this,master,...ports);
@@ -63,23 +78,44 @@
     return new Uint8Array(a.buffer);
   }
   let epoch=0, mounted=false, latest=null, busy=false, revision=0;
+  let acknowledged=0, queued=0, pendingSince=0, timeouts=0;
   async function deliver() {
     if (busy) return;
     busy=true;
     try {
       while (latest) {
-        const body=latest;
-        const res=await fetch('state',{method:'POST',body,cache:'no-store'});
-        if (!res.ok) throw Error('Story port '+res.status);
-        if (latest===body) latest=null;
+        // Identity matters. A later heartbeat can carry identical text.
+        const packet=latest;
+        const abort=typeof AbortController==='function'?new AbortController():null;
+        const timer=abort?setTimeout(()=>{timeouts++;abort.abort();},3500):null;
+        pendingSince=Date.now();
+        try {
+          const headers=packet.rev?{'X-WD-Revision':String(packet.rev)}:undefined;
+          const res=await fetch('state',{method:'POST',body:packet.body,headers,cache:'no-store',signal:abort?.signal});
+          if (!res.ok) throw Error('Story port '+res.status);
+          acknowledged=packet.rev;
+          if (latest===packet) latest=null;
+        } finally {
+          if(timer!==null)clearTimeout(timer);
+          pendingSince=0;
+        }
       }
     } catch (e) {
       if (latest) setTimeout(deliver,500);
     } finally { busy=false; }
   }
-  // Only the serialized game data crosses the room boundary. A KAGEnv
-  // bookmark needs its BMP wrapper, so recreate blank pixels locally.
+  // KAGEnv may save the same TextStream with or without a thumbnail.
+  // Reserve 0x0 for bare streams. Keep existing BMP room saves unchanged.
+  function bareStream(bytes) {
+    return bytes.length>=20 && bytes[1]===0xfe &&
+      (bytes[0]===0xff || (bytes[0]===0xfe && bytes[2]===2 && bytes[3]===0xff && bytes[4]===0xfe));
+  }
   function archive(bytes) {
+    if(bytes && bytes.length<=1048572 && bareStream(bytes)){
+      const data=new Uint8Array(4+bytes.length);
+      data.set(bytes,4);
+      return data;
+    }
     if (!bytes || bytes.length<56) throw Error('Missing room bookmark');
     const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
     const off=v.getUint32(2,true), w=v.getUint32(18,true), h=v.getUint32(22,true);
@@ -96,6 +132,7 @@
     if (bytes.length<6||bytes.length>1048576) throw Error('Invalid bookmark length');
     const meta=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
     const w=meta.getUint16(0,true),h=meta.getUint16(2,true);
+    if(w===0 && h===0 && bareStream(bytes.subarray(4)))return bytes.slice(4);
     if(w<1||h<1||w>2048||h>2048) throw Error('Invalid bookmark dimensions');
     const off=54+((w*3+3)&~3)*h;
     const raw=new Uint8Array(off+bytes.length-4),v=new DataView(raw.buffer);
@@ -117,13 +154,67 @@
     active=0;
     fetch('room-'+id,{method:'POST',body,cache:'no-store'}).catch(()=>{});
   }
+  // Keep diagnostics outside the coalescing story queue. Each marker is
+  // timestamped here, before loopback delivery, so arrival order is immaterial.
+  let action=null, order=0;
+  let probeTimer;
+  function pulse(a,source) {
+    if(a!==action||a?.kind!=='jump'||fault)return;
+    try {
+      const now=Date.now(), memory=window.performance?.memory;
+      const body=['WDPULSE',a.id,source,now,revision,queued,acknowledged,
+        pendingSince?Math.max(0,now-pendingSince):0,timeouts,
+        memory?.usedJSHeapSize||0,memory?.totalJSHeapSize||0].join(':');
+      fetch('state',{method:'POST',body,cache:'no-store'}).catch(()=>{});
+    } catch {}
+  }
+  function armProbe(a,index=0) {
+    if(typeof window.setTimeout!=='function'||index>=3)return;
+    probeTimer=window.setTimeout(()=>{
+      if(a!==action||fault)return;
+      pulse(a,'timer'+index);
+      armProbe(a,index+1);
+    },[500,2000,5500][index]);
+  }
+  function stamp(phase) {
+    try {
+      const a=action;
+      if (!a) return;
+      const body=['WDTRACE',a.kind,a.id,a.step,phase,++order,Date.now()].join(':');
+      fetch('state',{method:'POST',body,cache:'no-store'}).catch(()=>{});
+    } catch {}
+  }
+  function startTrace(kind,id,step) {
+    if(probeTimer!==undefined)clearTimeout(probeTimer);
+    action={kind,id,step,called:false,returned:false,sampled:false,seen:new Set()};
+    stamp('request');
+    if(kind==='jump')pulse(action,'start');
+  }
+  // Only the first occurrence matters. Discard unrelated/late observations.
+  function observe(phase) {
+    if (!action?.returned || action.seen.has(phase)) return;
+    action.seen.add(phase);
+    stamp(phase);
+  }
+  function mark(lines) {
+    const [,kind,id,phase]=lines, a=action;
+    if (!a||a.kind!==kind||String(a.id)!==id) return;
+    if (phase==='call'&&!a.called) a.called=true;
+    else if (a.kind==='jump'&&!a.called&&/^(compact|noCompact|compactError)$/.test(phase)&&!a.prepared) a.prepared=true;
+    else if ((phase==='return'||phase==='threw')&&a.called&&!a.returned) a.returned=true;
+    else if (phase==='poll'&&a.returned&&!a.polled) a.polled=true;
+    else return;
+    stamp(phase);
+    if(kind==='jump'&&phase==='return')armProbe(a);
+  }
   // A trapped WASM instance can no longer produce truthful heartbeats.
   let fault=false, reported=false;
   function reportTrap(data,source) {
     if(!mounted||reported)return;
     fault=true;
     reported=true;
-    latest='TRAP:'+data+':'+source;
+    stamp('trap');
+    latest={body:'TRAP:'+data+':'+source,rev:0};
     deliver();
   }
   function mainTrap(error) {
@@ -236,9 +327,13 @@
     },0);
   },true);
   window.WDStory = {
+    pulse(id) {
+      if(action?.id===id)pulse(action,'client');
+    },
     armPointer(id,step,button) {
       if(!mounted||fault||!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(step)||step<0||
           ![0,1,2].includes(button))return;
+      startTrace('pointer',id,step);
       pointer={id,step,button:[0,2,1][button],down:false};
       pointerStage(id,1);
     },
@@ -249,7 +344,7 @@
     volume(percent) {
       if (!Number.isFinite(percent)) return;
       level=Math.max(0,Math.min(100,percent))/100;
-      for (const gain of masters.values()) gain.gain.value=level;
+      refreshVolume();
     },
     // One-shot local pulse. Only the native engine knows the final game
     // coordinates after viewport scaling and any letterboxing.
@@ -259,6 +354,7 @@
     },
     user(seq) {
       if (!mounted || fault || !Number.isSafeInteger(seq) || seq<0) return;
+      observe('input');
       const fs=window.VLFS;
       clearTimeout(inputTimer);
       fs.registerOverlayFile('/wd-last-input.txt',wide(seq+'\n'));
@@ -289,7 +385,7 @@
           fs.registerOverlayFile('/wd-room.ksd',bytes);
         }else fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
         fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?(hot?2:1):0)+'\n'));
-      }catch(e){reply(id,new Uint8Array(0));}
+      }catch(e){console.warn('KRKR checkpoint failed preparing',id,load);reply(id,new Uint8Array(0));}
     },
     finished(bytes) {
       const [id,code]=utf16.decode(bytes).trim().split(/\s+/).map(Number);
@@ -297,9 +393,15 @@
       const fs=window.VLFS;
       try {
         if(code===1)reply(id,archive(fs._entries.get('/wd-room.ksd')?.data));
-        else if(code!==2)reply(id,new Uint8Array(0));
+        else if(code!==2){
+          console.warn('KRKR checkpoint failed at game API',id,code);
+          reply(id,new Uint8Array(0));
+        }
         else active=0;
-      }catch(e){reply(id,new Uint8Array(0));}
+      }catch(e){
+        console.warn('KRKR checkpoint failed at adapter',id,fs._entries.get('/wd-room.ksd')?.data?.length,e.message);
+        reply(id,new Uint8Array(0));
+      }
       fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
       fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
     },
@@ -345,9 +447,10 @@
       window.wdControl(6,true);
       setTimeout(()=>window.wdControl(6,false),65);
     },
-    jump(seq,scene,sample=0) {
+    jump(seq,scene,sample=0,compact=true) {
       if (!mounted || fault || !Number.isSafeInteger(seq) || seq<=0 || !Number.isSafeInteger(sample) || sample<0) return;
-      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'+sample+'\n'));
+      startTrace('jump',seq,seq);
+      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'+sample+'\n'+(compact?'':'keep\n')));
     },
     advance(seq,pages,cautious=false) {
       if(!mounted||fault||!Number.isSafeInteger(seq)||seq<=0||![1,2,5].includes(pages))return;
@@ -365,21 +468,47 @@
     write(bytes) {
       if(fault)return;
       const lines=utf16.decode(bytes).replace(/\r/g,'').replace(/\n$/,'').split('\n');
+      if (lines.length===4&&lines[0]==='WDTRACE') { mark(lines); return; }
+      if (lines.length===4&&lines[0]==='WDACT') {
+        const [,kind,id,event]=lines;
+        if(action?.kind===kind&&String(action.id)===id&&
+           /^(controls|hovered|bookload|booksave|probe|resume|page|voted|held|resumePoll|released|repoll|empty|selecting|reposted|poll8|poll32|conductorError|selectError|controlError|writeError)$/.test(event))observe(event);
+        return;
+      }
       if (lines.length<22) return;
       const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt,...items]=lines;
+      const a=action;
+      // Phase 1 only arms a click. A complete sample must be eligible for
+      // the client receipt, even when the mouse-up hook was unavailable.
+      if (a&&!a.sampled&&(a.kind==='jump'?Number(jumpReceipt)===a.id:
+          Number(ticket)===a.id&&(phase==='2'||phase==='3'))) {
+        a.sampled=true;
+        stamp('sample');
+      }
+      if(a?.returned && a.kind==='pointer' && Number(ticket)===a.id) {
+        if(mode==='MENU')observe(tag==='wd-dialog'?'dialog':tag==='wd-transition'?'transition':'menu');
+        else if(mode==='WAIT')observe('waiting');
+        else if(mode==='RUN')observe('running');
+        else if(mode==='CHOICE')observe('choice');
+        else if(mode==='BLOCK')observe('blocked');
+      }
       if(opening && mode!=='RUN' && mode!=='INTRO') endOpening();
       movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? [Number(line),Number(pos)] : null;
       canAdvance=confirm==='1';
       epoch=mode==='CHOICE'?Number(branch):0;
       // Compare the rendered TJS character sequence, never canvas pixels.
-      const message=new TextEncoder().encode(dialogue);
       const rev=++revision;
-      crypto.subtle.digest('SHA-256',message).then(buf=>{
+      const submit=hash=>{
         if (rev!==revision||fault) return;
-        const hash=Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('');
-        latest=[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt].join(':')+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t');
+        queued=rev;
+        latest={rev,body:[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt].join(':')+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t')};
         deliver();
-      });
+      };
+      // The empty string always has the same SHA-256 digest. RUN and
+      // choice receipts need no asynchronous turn to compute it.
+      if(!dialogue)submit('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+      else crypto.subtle.digest('SHA-256',new TextEncoder().encode(dialogue)).then(buf=>
+        submit(Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('')));
     }
   };
 })();

@@ -2,7 +2,7 @@ diff --git a/platforms/web/StorySync.tjs b/platforms/web/StorySync.tjs
 new file mode 100644
 --- /dev/null
 +++ b/platforms/web/StorySync.tjs
-@@ -0,0 +1,738 @@
+@@ -0,0 +1,1069 @@
 +// Kirikiroid2-Web KAG story adapter. Loaded by ScriptMgnIntf
 +// through its patch.tjs hook in the virtual filesystem, before startup.tjs.
 +global.wdStoryLast = "";
@@ -12,15 +12,23 @@ new file mode 100644
 +global.wdStoryApplied = 0;
 +global.wdEnteredStory = false;
 +global.wdStoryField = function(value) {
-+    return (""+value).split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
++    var text=""+value;
++    if(text.indexOf("\n")<0 && text.indexOf("\r")<0 && text.indexOf("\t")<0)return text;
++    return text.split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
 +};
 +global.wdStoryDialogue = function(k) {
 +    // KAGEnv can run an entire chapter inside a single [envplay] tag.
 +    // Read only semantic redraw operations. Object handles vary by process.
 +    var seq = k.current.redrawTextStates, text = "";
 +    for (var i=0; i<seq.count && i<4096; i++) {
-+        var op = [];
-+        op.assign(seq[i]);
++        // Ordinary redraw commands are arrays. Read them in place for this
++        // sample only; do not copy or retain a page of commands on every tick.
++        var op=seq[i];
++        if(!(op instanceof "Array")){
++            var copy=[];
++            copy.assign(op);
++            op=copy;
++        }
 +        if (op[0]=="clear") text="";
 +        if (op[0]=="processName" || op[0]=="processCh") text+=op[1];
 +    }
@@ -30,6 +38,7 @@ new file mode 100644
 +// executable script can be supplied in a room command.
 +global.wdRoomSerial=0;
 +global.wdLoaded=0;
++global.wdRestoreEcho=0;
 +global.wdColdMenu=false;
 +global.wdMenuWarming=0;
 +global.wdProbeId=0;
@@ -55,17 +64,23 @@ new file mode 100644
 +            wdEndJump();
 +            global.wdProbePage="";
 +            global.wdStoryActive=0;
++            wdObserved(4,"bookload");
 +            k.loadBookMarkFromFile("file://./wd-room.ksd");
 +            global.wdColdMenu=(load==1);
 +            global.wdMenuWarming=0;
 +            global.wdLoaded=serial;
++            global.wdRestoreEcho=2;
 +            global.wdStoryLast="";
 +            result=2;
 +        } else {
-+            k.saveBookMarkToFile("file://./wd-room.ksd");
-+            result=1;
++            wdObserved(8,"booksave");
++            if(typeof k.saveBookMarkToFile!="Object")result=-1;
++            else {
++                k.saveBookMarkToFile("file://./wd-room.ksd");
++                result=1;
++            }
 +        }
-+    } catch(e) { result=0; }
++    } catch(e) { result=load?-2:-3; }
 +    var reply=[serial,result];
 +    reply.save("file://./wd-room-status.txt");
 +    return 1;
@@ -105,25 +120,63 @@ new file mode 100644
 +
 +    return copy;
 +};
++// Store only scalar identities globally. A returning window/conductor can
++// still own our hooks, so never capture the hook itself as the original.
++global.wdOwnerSerial=0;
++global.wdOwnerKey=function(o){
++    if(typeof o.__wd_ownerId!="Integer")o.__wd_ownerId=++global.wdOwnerSerial;
++    return o.__wd_ownerId;
++};
++global.wdIsOwner=function(o,id){
++    // A native callback can invalidate its receiver before it returns.
++    try{return id>0 && typeof o.__wd_ownerId=="Integer" && o.__wd_ownerId==id;}
++    catch(e){return false;}
++};
 +// Capture the original handler per conductor. Replacing the conductor during
 +// a transition must never redirect a callback on the old one to the new one.
 +global.wdTagFilter=function(a){
-+    if(global.wdSeeking && global.wdMovieOwner===this.owner)try{wdSeeMovie(a.tagname);}catch(e){}
-+    if(!(global.wdMovieOwner===this.owner) || (!global.wdFast && !global.wdMovieNames.count))
-+        return this.saved(...);
-+    var tag=a;
-+    try{tag=global.wdMovieFilter(a);}catch(e){global.wdMovieNames=[];}
-+    return this.saved(tag);
++    if(global.wdSeeking && global.wdIsOwner(this,global.wdMovieOwner))try{wdSeeMovie(a.tagname);}catch(e){}
++    // A game tag can pump the event queue before its layer changes finish.
++    // In particular, do not restore onTag from a nested timer callback.
++    var result;
++    global.wdCallbackDepth++;
++    try{
++        if(!global.wdIsOwner(this,global.wdMovieOwner) || (!global.wdFast && !global.wdMovieNames.count)){
++            result=this.__wd_saved_onTag(...);
++        }else{
++            var tag=a;
++            try{tag=global.wdMovieFilter(a);}catch(e){global.wdMovieNames=[];}
++            result=this.__wd_saved_onTag(tag);
++        }
++    }catch(e){global.wdCallbackDepth--;throw e;}
++    global.wdCallbackDepth--;
++    return result;
 +};
 +global.wdEnsureMovies=function(c){
-+    if(global.wdMovieOwner===c || typeof c.onTag!="Object")return;
++    if(wdIsOwner(c,global.wdMovieOwner) || typeof c.onTag!="Object")return;
 +    global.wdMovieNames=[];
-+    var context=%["owner"=>c,"saved"=>(c.onTag incontextof c)];
-+    c.onTag=global.wdTagFilter incontextof context;
-+    global.wdMovieOwner=c;
++    var id=wdOwnerKey(c), hook=(global.wdTagFilter incontextof c);
++    if(!(c.onTag===hook)){
++        // Bind both slots to c for TJS self-reference compensation. No back-pointing context.
++        c.__wd_saved_onTag=(c.onTag incontextof c);
++        c.onTag=hook;
++    }
++    global.wdMovieOwner=id;
 +};
-+global.wdMovieOwner=void;
++global.wdMovieOwner=0;
++// Restore only our own filter, on the live conductor, outside tag dispatch.
++// Keep it through a seek and through the last deferred movie deletion.
++global.wdReleaseMovies=function(c){
++    if(!global.wdMovieOwner || global.wdFast || global.wdSeeking || global.wdMovieNames.count)return;
++    if(!wdIsOwner(c,global.wdMovieOwner))return;
++    if(c.onTag===(global.wdTagFilter incontextof c)){
++        c.onTag=c.__wd_saved_onTag;
++        c.__wd_saved_onTag=void;
++    }
++    global.wdMovieOwner=0;
++};
 +global.wdControlSerial=0;
++global.wdCompactSerial=0;
 +global.wdJumpReceipt=0;
 +global.wdPages=0;
 +global.wdFast=false;
@@ -177,23 +230,107 @@ new file mode 100644
 +global.wdPointerPolls=0;
 +global.wdPointerAge=0;
 +global.wdPointerMode="";
-+global.wdPointerOwner=void;
++global.wdPointerOwner=0;
 +global.wdPointerHandled=0;
++// Confirmation dialogs can dismiss before the replacement page is ready.
++// Keep only a ticket and a scalar page key, never a window or dialog.
++global.wdDialogTicket=0;
++global.wdDialogPage="";
++global.wdDialogBlankPolls=0;
++global.wdSettling=function(k,c,mode,dialogue,chart){
++    if(!global.wdDialogTicket)return false;
++    if(mode!="WAIT" || k.skipMode || k.autoMode || wdModal(k) ||
++       (global.wdPointerPhase==1 && (global.wdPointerAge>0 ||
++        global.wdPointerHandled==global.wdDialogTicket))){
++        global.wdDialogPage="";
++        return true;
++    }
++    // The same conductor position can span a blank fade, text reveal
++    // and the actual restored page. Never block input or state sampling.
++    // Also allow games with a genuinely blank wait to regain controls.
++    if(dialogue=="" && ++global.wdDialogBlankPolls<=120){
++        global.wdDialogPage="";
++        return true;
++    }
++    var page=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,c.lastTagName,chart,dialogue].join("\t");
++    if(page!=global.wdDialogPage){
++        global.wdDialogPage=page;
++        return true;
++    }
++    global.wdDialogPage="";
++    global.wdDialogTicket=0;
++    return false;
++};
 +// Some KAG windows expose the native mouse-up method. Observe it without
 +// replacing the layer click handler or changing the original return value.
++// Native UI callbacks can pump the timer, replace the window or throw.
++// Use a scalar nesting depth, independent of wdInPoll (used by shortcuts).
++// Local diagnostics share only the existing in-process status writer.
++// No game field, exception text or object is retained in a marker.
++global.wdNextPollId=0;
++global.wdNextPollKind="";
++// Report at most one occurrence of each adapter operation per action.
++// These observations do not acknowledge a click or reset the heartbeat.
++global.wdWatchId=0;
++global.wdWatchKind="";
++global.wdWatchMask=0;
++global.wdAfterRun=0;
++global.wdKeepCache=false;
++global.wdLiveScene=0;
++global.wdSampleAfterTurn=0;
++global.wdObserved=function(bit,name){
++    if(!global.wdWatchId || (global.wdWatchMask & bit))return;
++    global.wdWatchMask|=bit;
++    try{
++        var note=["WDACT",global.wdWatchKind,global.wdWatchId,name];
++        note.save("file://./wd-story.txt");
++    }catch(e){}
++};
++global.wdMark=function(kind,id,phase){
++    if(phase=="return"){
++        global.wdWatchId=id;
++        global.wdWatchKind=kind;
++        global.wdWatchMask=0;
++        global.wdAfterRun=0;
++        global.wdNextPollId=id;
++        global.wdNextPollKind=kind;
++    }
++    try{
++        var note=["WDTRACE",kind,id,phase];
++        note.save("file://./wd-story.txt");
++    }catch(e){}
++};
++global.wdCallbackDepth=0;
 +global.wdPointerUp=function(){
-+    var id=global.wdPointerId;
-+    var value=this.saved(...);
-+    if(global.wdPointerOwner===this.owner && id==global.wdPointerId && global.wdPointerPhase==1)
++    var id=global.wdPointerId, owner=global.wdPointerOwner;
++    var pending=global.wdPointerPhase==1 && global.wdIsOwner(this,owner);
++    var value;
++    global.wdCallbackDepth++;
++    if(pending)wdMark("pointer",id,"call");
++    try{value=this.__wd_saved_onMouseUp(...);}
++    catch(e){
++        if(pending)wdMark("pointer",id,"threw");
++        global.wdCallbackDepth--;
++        throw e;
++    }
++    if(pending)wdMark("pointer",id,"return");
++    global.wdCallbackDepth--;
++    // Compare identities only. The old receiver may no longer be readable.
++    if(pending && global.kag===this && owner==global.wdPointerOwner &&
++       id==global.wdPointerId && global.wdPointerPhase==1)
 +        global.wdPointerHandled=id;
 +    return value;
 +};
 +global.wdBindPointer=function(k){
-+    if(global.wdPointerOwner===k)return;
++    if(wdIsOwner(k,global.wdPointerOwner))return;
 +    if(typeof k.onMouseUp!="Object" || !(k.onMouseUp instanceof "Function"))return;
-+    var ctx=%["saved"=>(k.onMouseUp incontextof k),"owner"=>k];
-+    k.onMouseUp=global.wdPointerUp incontextof ctx;
-+    global.wdPointerOwner=k;
++    var id=wdOwnerKey(k), hook=(global.wdPointerUp incontextof k);
++    if(!(k.onMouseUp===hook)){
++        // Bind both slots to k for TJS self-reference compensation. No back-pointing context.
++        k.__wd_saved_onMouseUp=(k.onMouseUp incontextof k);
++        k.onMouseUp=hook;
++    }
++    global.wdPointerOwner=id;
 +};
 +global.wdPointerTick=function(k,mode){
 +    var cmd=[];
@@ -202,6 +339,9 @@ new file mode 100644
 +    var id=int(cmd[0]),stage=int(cmd[1]);
 +    if(id<=0 || id<global.wdPointerId)return;
 +    if(id>global.wdPointerId){
++        global.wdDialogTicket=0;
++        global.wdDialogPage="";
++        global.wdDialogBlankPolls=0;
 +        global.wdPointerId=id;
 +        global.wdPointerPhase=0;
 +        global.wdPointerPolls=0;
@@ -216,7 +356,10 @@ new file mode 100644
 +        return;
 +    }
 +    if(stage==1){
-+        if(!global.wdPointerPhase)try{wdBindPointer(k);}catch(e){}
++        if(!global.wdPointerPhase){
++            if(mode=="MENU" && wdMenuTag(k)=="wd-dialog")global.wdDialogTicket=id;
++            try{wdBindPointer(k);}catch(e){}
++        }
 +        global.wdPointerPhase=1;
 +        return;
 +    }
@@ -254,6 +397,7 @@ new file mode 100644
 +    var cmd=[];
 +    cmd.load("file://./wd-sync.txt");
 +    if(cmd.count<2 || int(cmd[0])<=global.wdProbeId)return false;
++    wdObserved(16,"probe");
 +    var previous=global.wdProbeId, expected=int(cmd[1]);
 +    global.wdProbeId=int(cmd[0]);
 +    global.wdStoryLast="";
@@ -291,6 +435,8 @@ new file mode 100644
 +// Only advance at a real KAG page boundary. In particular, do not force
 +// skipMode from inside onPrimaryClickByKey: a page can start a transition,
 +// release a layer or change conductors before that call returns.
++// 0 keeps the sample, 1 reports a hold as RUN, 2 discards the sample
++// because a game callback may have changed the page even on error.
 +global.wdAdvance=function(k,c,mode,dialogue,chart) {
 +    if(mode=="MENU" || mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || mode=="PAUSE" || mode=="INTRO"){
 +        wdResetBatch();
@@ -315,8 +461,10 @@ new file mode 100644
 +        if(mode=="TEXT" && global.wdFast && global.wdReveal && !k.skipMode && !k.autoMode){
 +            global.wdReveal=false;
 +            try{
-+                if(!k.selectShowing && !k.clickWaiting && !wdModal(k) && typeof k.skipToPage=="Object")
-+                    k.skipToPage();
++                if(!k.selectShowing && !k.clickWaiting && !wdModal(k) && typeof k.skipToPage=="Object"){
++                    try{k.skipToPage();}catch(e){}
++                    return 2;
++                }
 +            }catch(e){}
 +        }
 +        return 0;
@@ -326,8 +474,20 @@ new file mode 100644
 +        var cmd=[];
 +        cmd.load("file://./wd-advance.txt");
 +        if(cmd.count<2 || int(cmd[0])<=global.wdControlSerial)return 0;
-+        global.wdControlSerial=int(cmd[0]);
 +        var count=int(cmd[1]);
++        // Service a live jump's cache cleanup on its own timer turn. Never
++        // acknowledge the command here. Its probe and page are rechecked on
++        // the next poll, after all references in this stack have unwound.
++        if((count==-1 || count==-2) && cmd.count>2 && int(cmd[2])>0 &&
++           int(cmd[2])==global.wdProbeId && int(cmd[0])!=global.wdCompactSerial &&
++           !wdModal(k) && (global.wdJumpCaps & -count)){
++            global.wdCompactSerial=int(cmd[0]);
++            global.wdKeepCache=cmd.count>3 && cmd[3]=="keep";
++            if(global.wdKeepCache)return -3;
++            try{if(typeof System.doCompact=="Object")return -3;}catch(e){}
++            wdMark("jump",global.wdCompactSerial,"noCompact");
++        }
++        global.wdControlSerial=int(cmd[0]);
 +        if(count==-1 || count==-2){
 +            // A consumed serial alone does not establish that skipToStop ran.
 +            // Recheck the exact KAG page sampled for this live jump.
@@ -335,14 +495,16 @@ new file mode 100644
 +            var expected=cmd.count>2?int(cmd[2]):0;
 +            var key=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,c.lastTagName,chart,dialogue].join("\t");
 +            if(expected && (expected!=global.wdProbeId || key!=global.wdProbePage))return 0;
-+            if(!wdModal(k) && (global.wdJumpCaps & -count))try{
-+                if(count==-2)k.skipToStop(true,,,true);
-+                else k.skipToStop(true);
-+                global.wdJumpReceipt=global.wdControlSerial;
-+                return 1;
-+            }catch(e){}
++            if(!wdModal(k) && (global.wdJumpCaps & -count)){
++                // Let both sampling frames unwind before calling into the
++                // game. No page, conductor or button locals cross the jump.
++                global.wdLiveScene=0;
++                if(expected>0 && count==-2)global.wdLiveScene=global.wdControlSerial;
++                return count;
++            }
 +            return 0;
 +        }
++        wdObserved(64,"page");
 +        global.wdPages=count;
 +        global.wdCautious=cmd.count>=3 && int(cmd[2])==1;
 +        global.wdFast=global.wdPages>1 || global.wdCautious;
@@ -364,8 +526,7 @@ new file mode 100644
 +    global.wdReveal=global.wdFast && !global.wdCautious;
 +    try { k.onPrimaryClickByKey(); }
 +    catch(e) { wdResetBatch(); }
-+    global.wdStoryLast="";
-+    return 1;
++    return 2;
 +};
 +// A movie skip can also cover the short pre-title animation. Resolve the
 +// primary action here, on the VM's timer, and never against screen coordinates.
@@ -404,7 +565,7 @@ new file mode 100644
 +global.wdSeekTick=function(k,c,mode){
 +    if(!global.wdSeeking)return false;
 +    if(mode=="MENU" || mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || k.selectShowing ||
-+       k.autoMode || ++global.wdSeekTicks>1800 || !(global.wdMenuOwner===k) ||
++       k.autoMode || ++global.wdSeekTicks>1800 || !wdIsOwner(k,global.wdMenuOwner) ||
 +       wdLastInput()!=global.wdSeekInput){
 +        global.wdSeeking=false;
 +        return false;
@@ -413,10 +574,12 @@ new file mode 100644
 +    if(k.skipMode || mode!="WAIT")return false;
 +    global.wdSeeking=false;
 +    if(!global.wdCrossMovie || wdModal(k))return false;
++    wdObserved(32,"resume");
 +    k.skipToStop(true);
 +    global.wdSeeking=false;
 +    return true;
 +};
++// Only an active, temporary _allskip override needs its actual receiver for restoration.
 +global.wdJumpOwner=void;
 +global.wdJumpCaps=0;
 +global.wdEndJump=function(){
@@ -433,7 +596,7 @@ new file mode 100644
 +};
 +global.wdNativeStop=function(jump,b,c,scene){
 +    var k=global.kag;
-+    if(jump && k===this.owner && !k.selectShowing && !k.skipMode && !k.autoMode &&
++    if(jump && k===this && !k.selectShowing && !k.skipMode && !k.autoMode &&
 +       (global.wdJumpCaps & (scene?2:1))){
 +        // Only intercept a genuine user menu request. The room reissues this
 +        // exact operation from wdAdvance after saving, inside wdInPoll.
@@ -457,15 +620,24 @@ new file mode 100644
 +        // Only the active stop operation may pass unread text. Never use
 +        // the persisted preference setter or modify read-label history.
 +        if(typeof k._allskip=="Integer" && !k._allskip){
++            if(typeof global.wdJumpOwner=="Object" && !(global.wdJumpOwner===k))wdEndJump();
 +            global.wdJumpOwner=k;
-+            k._allskip=true;
++            try{k._allskip=true;}catch(e){global.wdSeeking=false;wdEndJump();throw e;}
 +        }
 +    }
++    var result;
++    global.wdCallbackDepth++;
 +    try{
-+        var result=this.saved(...);
-+        wdJumpTick(k);
-+        return result;
-+    }catch(e){global.wdSeeking=false;wdEndJump();throw e;}
++        result=this.__wd_saved_skipToStop(...);
++        wdJumpTick(global.kag);
++    }catch(e){
++        global.wdCallbackDepth--;
++        global.wdSeeking=false;
++        wdEndJump();
++        throw e;
++    }
++    global.wdCallbackDepth--;
++    return result;
 +};
 +global.wdBindStop=function(k){
 +    global.wdJumpCaps=0;
@@ -474,8 +646,11 @@ new file mode 100644
 +        if(typeof k.goNextMenuItem=="Object")global.wdJumpCaps|=1;
 +        if(typeof k.goNextScnMenuItem=="Object")global.wdJumpCaps|=2;
 +        if(!global.wdJumpCaps)return;
-+        var ctx=%["saved"=>(k.skipToStop incontextof k),"owner"=>k];
-+        k.skipToStop=global.wdNativeStop incontextof ctx;
++        var hook=(global.wdNativeStop incontextof k);
++        if(k.skipToStop===hook)return;
++        // Bind both slots to k for TJS self-reference compensation. No back-pointing context.
++        k.__wd_saved_skipToStop=(k.skipToStop incontextof k);
++        k.skipToStop=hook;
 +    }catch(e){global.wdJumpCaps=0;}
 +};
 +// A cold KAG bookmark can skip the normal end-of-loading notification.
@@ -536,51 +711,99 @@ new file mode 100644
 +// Other script calls keep their original parameters and receiver.
 +global.wdQuickSequence=0;
 +global.wdQuickCommand=0;
-+global.wdMenuOwner=void;
-+global.wdQuickHook=function(){
++global.wdMenuOwner=0;
++global.wdQuickHook=function(action){
 +    try{
 +        var k=global.kag;
-+        if(global.wdMenuOwner===k && !k.selectShowing && !global.wdInPoll && !wdModal(k)){
++        if(wdIsOwner(k,global.wdMenuOwner) && !k.selectShowing && !global.wdInPoll && !wdModal(k)){
 +            var cmd=[];
 +            cmd.load("file://./wd-user.txt");
 +            if(cmd.count && int(cmd[0])>0){
 +                global.wdQuickSequence=int(cmd[0]);
-+                global.wdQuickCommand=this.action;
++                global.wdQuickCommand=action;
 +                global.wdStoryLast="";
 +                return true;
 +            }
 +        }
 +    }catch(e){}
-+    return this.saved(...);
++    return false;
 +};
-+global.wdBindShortcut=function(o,name,action){
++// Forward ... in each entry point, not in the shared interception test.
++global.wdHookSkipToNextStopByKey=function(){
++    if(global.wdQuickHook(1))return true;
++    return this.__wd_saved_skipToNextStopByKey(...);
++};
++global.wdHookOnSkipToNextStopMenuItemClick=function(){
++    if(global.wdQuickHook(1))return true;
++    return this.__wd_saved_onSkipToNextStopMenuItemClick(...);
++};
++global.wdHookSwitchAutoModeByKey=function(){
++    if(global.wdQuickHook(3))return true;
++    return this.__wd_saved_switchAutoModeByKey(...);
++};
++global.wdHookOnAutoModeMenuItemClick=function(){
++    if(global.wdQuickHook(3))return true;
++    return this.__wd_saved_onAutoModeMenuItemClick(...);
++};
++global.wdHookSkipmodeAction=function(){
++    if(global.wdQuickHook(1))return true;
++    return this.__wd_saved_skipmodeAction(...);
++};
++global.wdHookAutomodeAction=function(){
++    if(global.wdQuickHook(3))return true;
++    return this.__wd_saved_automodeAction(...);
++};
++global.wdBindShortcut=function(o,name,hook){
++    var slot="__wd_saved_"+name;
 +    try{
 +        if(typeof o[name]!="Object")return false;
 +        var fn=o[name];
 +        if(!(fn instanceof "Function"))return false;
-+        // A global plugin function may already be bound to its action object.
-+        var ctx=%["saved"=>(o===global ? fn : (fn incontextof o)),"action"=>action];
-+        o[name]=global.wdQuickHook incontextof ctx;
++        var bound=(hook incontextof o);
++        if(fn===bound)return true;
++        // Bind both slots to o for TJS self-reference compensation. No back-pointing context.
++        // Global plugin originals must retain their own action receiver.
++        o[slot]=(o===global ? fn : (fn incontextof o));
++        try{o[name]=bound;}catch(e){o[slot]=void;throw e;}
 +        return true;
 +    }catch(e){return false;}
 +};
 +global.wdBoundSkip=false;
 +global.wdBoundAuto=false;
++// Drop a plugin receiver if the plugin removes or replaces its global action.
++// A later WAIT can register the new action through the normal late-bind path.
++global.wdReleaseOldActions=function(){
++    if(global.wdBoundSkip && (typeof global.skipmodeAction!="Object" ||
++       !(global.skipmodeAction===(global.wdHookSkipmodeAction incontextof global)))){
++        global.__wd_saved_skipmodeAction=void;
++        global.wdBoundSkip=false;
++    }
++    if(global.wdBoundAuto && (typeof global.automodeAction!="Object" ||
++       !(global.automodeAction===(global.wdHookAutomodeAction incontextof global)))){
++        global.__wd_saved_automodeAction=void;
++        global.wdBoundAuto=false;
++    }
++};
 +global.wdCanSkip=false;
 +global.wdCanAuto=false;
-+global.wdRegisterShortcuts=function(k){
-+    if(!(global.wdMenuOwner===k)){
-+        global.wdMenuOwner=k;
++global.wdRegisterShortcuts=function(k,deferControls){
++    if(!wdIsOwner(k,global.wdMenuOwner)){
++        global.wdMenuOwner=wdOwnerKey(k);
 +        wdBindStop(k);
-+        global.wdCanSkip=wdBindShortcut(k,"skipToNextStopByKey",1);
-+        if(wdBindShortcut(k,"onSkipToNextStopMenuItemClick",1))global.wdCanSkip=true;
-+        global.wdCanAuto=wdBindShortcut(k,"switchAutoModeByKey",3);
-+        if(wdBindShortcut(k,"onAutoModeMenuItemClick",3))global.wdCanAuto=true;
++        global.wdCanSkip=wdBindShortcut(k,"skipToNextStopByKey",global.wdHookSkipToNextStopByKey);
++        if(wdBindShortcut(k,"onSkipToNextStopMenuItemClick",global.wdHookOnSkipToNextStopMenuItemClick))global.wdCanSkip=true;
++        global.wdCanAuto=wdBindShortcut(k,"switchAutoModeByKey",global.wdHookSwitchAutoModeByKey);
++        if(wdBindShortcut(k,"onAutoModeMenuItemClick",global.wdHookOnAutoModeMenuItemClick))global.wdCanAuto=true;
 +    }
 +    // Plugins can define these actions after the first dialogue.
-+    if(!global.wdBoundSkip)global.wdBoundSkip=wdBindShortcut(global,"skipmodeAction",1);
-+    if(!global.wdBoundAuto)global.wdBoundAuto=wdBindShortcut(global,"automodeAction",3);
++    if(!global.wdBoundSkip)global.wdBoundSkip=wdBindShortcut(global,"skipmodeAction",global.wdHookSkipmodeAction);
++    if(!global.wdBoundAuto)global.wdBoundAuto=wdBindShortcut(global,"automodeAction",global.wdHookAutomodeAction);
 +    if(global.wdPages || k.skipMode || k.autoMode || wdModal(k))return;
++    if(!deferControls)wdEnableControls(k);
++    return true;
++};
++global.wdEnableControls=function(k){
++    wdObserved(1,"controls");
 +    // Enable only the controls with a shared replacement at a normal wait.
 +    // Preserve read history, skip preferences and script-defined modal locks.
 +    if(global.wdBoundSkip){
@@ -603,19 +826,21 @@ new file mode 100644
 +// coordinates. Never invent a click, modify the cursor or start a game timer.
 +global.wdHoverSerial=0;
 +global.wdHoverPoll=0;
-+global.wdHoverTick=function(k,mode){
++global.wdHoverTick=function(k,mode,settling){
 +    if(++global.wdHoverPoll<3)return;
 +    global.wdHoverPoll=0;
 +    var request=[];
 +    request.load("file://./wd-hover.txt");
 +    if(!request.count || int(request[0])<=global.wdHoverSerial)return;
 +    global.wdHoverSerial=int(request[0]);
++    if(settling && mode=="WAIT")return;
 +    if(mode!="WAIT" && mode!="STOP" && mode!="PAUSE")return;
 +    if(global.wdFast || k.selectShowing || k.skipMode || k.autoMode || wdModal(k))return;
 +    if(typeof k.onMouseMove!="Object" || !(k.onMouseMove instanceof "Function"))return;
 +    if(typeof k.primaryCursorX!="Integer" || typeof k.primaryCursorY!="Integer")return;
 +    var x=k.primaryCursorX,y=k.primaryCursorY;
 +    if(x<0 || y<0 || x>=k.primaryLayer.width || y>=k.primaryLayer.height)return;
++    wdObserved(2,"hovered");
 +    k.onMouseMove(x,y,0);
 +};
 +// A script can stop native choice seeking for an informational panel.
@@ -637,10 +862,14 @@ new file mode 100644
 +    return tag;
 +};
 +global.wdStoryOnce = function() {
++    var stage="conductorError";
 +    try {
 +        var k=global.kag, c=k.mainConductor;
-+        if (c.curStorage=="") return;
-+        var mode="RUN", dialogue="", choices=[], chart="";
++        if (c.curStorage=="") {
++            if(global.wdAfterRun)wdObserved(1024,"empty");
++            return;
++        }
++        var mode="RUN", dialogue="", choices=[], chart="", refresh=false;
 +        try { chart=wdStoryField(global.f.currentChartPos); } catch(e) {}
 +        if (!k.selectShowing) global.wdStoryActive=0;
 +        // Do not mistake the initial title screen for a settings overlay.
@@ -650,6 +879,8 @@ new file mode 100644
 +        } else if (global.wdEnteredStory && typeof k.transShowing=="Integer" && k.transShowing) {
 +            mode="RUN";
 +        } else if (k.selectShowing) {
++            stage="selectError";
++            if(global.wdAfterRun)wdObserved(2048,"selecting");
 +            var layer=k.selectLayer, buttons=layer.selects;
 +            mode="BLOCK";
 +            if (layer.visible && layer.enabled && buttons.count>0 && buttons.count<=16) {
@@ -674,6 +905,7 @@ new file mode 100644
 +                            var index=int(cmd[1]);
 +                            if (index>=0 && index<buttons.count) {
 +                                global.wdStoryApplied=global.wdStoryBranch;
++                                wdObserved(128,"voted");
 +                                layer.onButtonClick(buttons[index]);
 +                                return;
 +                            }
@@ -691,28 +923,45 @@ new file mode 100644
 +        else if (c.status==0 && !k.skipMode && !k.autoMode) mode="PAUSE";
 +        else if (!k.skipMode && (c.lastTagName=="sysvoice" || c.lastTagName=="wbl")) mode="INTRO";
 +        else if (c.lastTagName=="ch" && !k.skipMode) mode="TEXT";
++        stage="controlError";
 +        wdJumpTick(k);
 +        if(mode=="WAIT"){
 +            try{wdFinishColdMenu(k);}catch(e){}
 +            if(global.wdMenuWarming>0)mode="RUN";
-+            else try{wdRegisterShortcuts(k);}catch(e){}
++            else try{refresh=wdRegisterShortcuts(k,true);}catch(e){}
 +        }
 +        try{if(wdSeekTick(k,c,mode))return;}catch(e){global.wdSeeking=false;}
++        if(mode=="WAIT" || mode=="CHOICE" || mode=="STOP" || mode=="MENU")
++            try{wdReleaseMovies(c);}catch(e){}
 +        if (wdRoomTick(k,mode)) return;
 +        if (wdProbeTick(k,c,mode,dialogue,chart)) return;
 +        try { if(wdOpeningTick(k,c,mode))return; } catch(e) { global.wdOpening=false; }
-+        if (wdAdvance(k,c,mode,dialogue,chart)) {
-+            // A synchronous callback may already have replaced the scene.
-+            // Never dereference the previous conductor after that handoff.
-+            if(!(global.kag===k) || !(k.mainConductor===c)){
-+                wdResetBatch();
-+                return;
-+            }
-+            mode="RUN";
++        var advance=wdAdvance(k,c,mode,dialogue,chart);
++        if(advance==-1 || advance==-2 || advance==-3){
++            global.wdStoryLast="";
++            return advance;
 +        }
++        if(advance==2){
++            // The same conductor can now describe a different page. Keep the
++            // serial and receipt for the next complete poll, including CHOICE.
++            global.wdStoryLast="";
++            if(global.wdFast || global.wdPages || global.wdHold)try{
++                if(!(global.kag===k) || !(k.mainConductor===c))wdResetBatch();
++            }catch(e){wdResetBatch();}
++            return;
++        }
++        if(advance==1)mode="RUN";
 +        wdPointerTick(k,mode);
++        var settling=wdSettling(k,c,mode,dialogue,chart);
++        if(settling && mode=="WAIT")wdObserved(256,"held");
++        // Work on the live toolbar only after bookmark, jump and page
++        // commands have declined this poll. A mouse-up can still be settling.
++        if(refresh && !settling && mode=="WAIT" && !global.wdSeeking && !global.wdPages &&
++           !(global.wdPointerPhase==1 && (global.wdPointerAge>0 ||
++             global.wdPointerHandled==global.wdPointerId)))try{wdEnableControls(k);}catch(e){}
 +        var tag=mode=="MENU"?wdMenuTag(k):wdStoryField(c.lastTagName);
 +        if(mode=="PAUSE")tag=wdPauseTag(k,tag);
++        stage="writeError";
 +        var data=[wdStoryField(c.curStorage),wdStoryField(c.curLabel),c.curLine,c.curPos,
 +                  c.callStackDepth,mode,tag,int(k.autoMode),int(k.skipMode),dialogue,chart,global.wdStoryBranch,
 +                  int(typeof k.onPrimaryClickByKey=="Object"),global.wdControlSerial,
@@ -722,30 +971,112 @@ new file mode 100644
 +        var key=data.join("\t");
 +        // Repeat a static state locally every ~2s. A Java render tick
 +        // alone cannot tell whether the KAG timer is still alive.
-+        if (key!=global.wdStoryLast || ++global.wdStoryIdle>=32) {
++        // Confirm a restored page from another live sample, not a cached
++        // Java tick. Limit the shorter heartbeat to two unchanged samples.
++        var echo=global.wdRestoreEcho>0 && (mode=="WAIT" || mode=="CHOICE");
++        if (key!=global.wdStoryLast || ++global.wdStoryIdle>=(echo?5:32)) {
++            if(echo && key==global.wdStoryLast)global.wdRestoreEcho--;
 +            global.wdStoryIdle=0;
 +            data.save("file://./wd-story.txt");
 +            global.wdStoryLast=key;
++            if(global.wdAfterRun){
++                wdObserved(4096,"reposted");
++                global.wdAfterRun=0;
++            }else if(mode=="RUN" && global.wdWatchKind=="jump" &&
++                     global.wdWatchId==global.wdJumpReceipt && !(global.wdWatchMask & 4096)){
++                global.wdAfterRun=1;
++            }
 +        }
-+        try{wdHoverTick(k,mode);}catch(e){}
++        try{wdHoverTick(k,mode,settling);}catch(e){}
 +    } catch(e) {
 +        // kag and its layers are created/destroyed by the game script.
++        if(global.wdAfterRun)wdObserved(8192,stage);
 +    }
++};
++// Run the validated jump in this same timer dispatch. Do not queue it
++// for a later page. Only a scalar command survives wdStoryOnce().
++global.wdDispatchJump=function(command){
++    var action=global.wdControlSerial, k=global.kag;
++    if(!wdIsOwner(k,global.wdMenuOwner) || !k.clickWaiting || k.selectShowing ||
++       k.skipMode || k.autoMode || wdModal(k) || !(global.wdJumpCaps & -command))return;
++    wdMark("jump",action,"call");
++    try{
++        if(command==-2)k.skipToStop(true,,,true);
++        else k.skipToStop(true);
++        global.wdJumpReceipt=action;
++        wdMark("jump",action,"return");
++    }catch(e){wdMark("jump",action,"threw");}
 +};
 +global.wdInPoll=false;
 +global.wdStoryPoll = new Timer(function(){
-+    if(global.wdInPoll)return;
++    if(global.wdInPoll || global.wdCallbackDepth>0)return;
 +    global.wdInPoll=true;
-+    try{wdStoryOnce();}catch(e){}
++    if(global.wdAfterRun){
++        wdObserved(512,"repoll");
++        global.wdAfterRun++;
++        if(global.wdAfterRun==9)wdObserved(16384,"poll8");
++        if(global.wdAfterRun==33)wdObserved(32768,"poll32");
++    }
++    // Distinguish time before the next adapter turn from sampling itself.
++    if(global.wdNextPollId>0){
++        wdMark(global.wdNextPollKind,global.wdNextPollId,"poll");
++        // Leave the first timer turn after a live scene call free of
++        // game-object accesses. Do not synthesize a state or a receipt.
++        if(global.wdNextPollKind=="jump" && global.wdNextPollId==global.wdLiveScene){
++            global.wdSampleAfterTurn=global.wdNextPollId;
++            global.wdNextPollId=0;
++            global.wdInPoll=false;
++            return;
++        }
++        global.wdNextPollId=0;
++    }
++    if(global.wdSampleAfterTurn){
++        if(global.wdWatchKind=="jump" && global.wdWatchId==global.wdSampleAfterTurn)
++            wdObserved(131072,"resumePoll");
++        global.wdSampleAfterTurn=0;
++    }
++    var command=0;
++    try{command=wdStoryOnce();}catch(e){}
++    try{wdReleaseOldActions();}catch(e){}
++    if(command==-3){
++        // Preserve the extra timer turn and page checks in both modes.
++        if(global.wdKeepCache){
++            wdMark("jump",global.wdCompactSerial,"noCompact");
++            global.wdInPoll=false;
++            return;
++        }
++        try{
++            System.doCompact();
++            wdMark("jump",global.wdCompactSerial,"compact");
++        }catch(e){wdMark("jump",global.wdCompactSerial,"compactError");}
++        global.wdInPoll=false;
++        return;
++    }
++    if(command==-1 || command==-2){
++        // wdNativeStop handles ownership and restores the temporary skip
++        // flag. Do not inspect plugin receivers again after this dispatch.
++        try{wdDispatchJump(command);}catch(e){}
++        global.wdInPoll=false;
++        return;
++    }
++    // Even an empty conductor or an early return may follow a KAG handoff.
++    if(typeof global.wdJumpOwner=="Object")try{
++        if(!(global.wdJumpOwner===global.kag))wdEndJump();
++    }catch(e){wdEndJump();}
++    if(global.wdAfterRun==1)wdObserved(65536,"released");
 +    global.wdInPoll=false;
 +}, "");
++// The Web timer queues missed intervals together after a slow frame.
++// Each dispatch should sample the live page only once. Otherwise one
++// frame can satisfy several pointer-settle polls or page holds at once.
++global.wdStoryPoll.capacity=1;
 +global.wdStoryPoll.interval=60;
 +global.wdStoryPoll.enabled=true;
 diff --git a/platforms/web/story-sync.js b/platforms/web/story-sync.js
 new file mode 100644
 --- /dev/null
 +++ b/platforms/web/story-sync.js
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,524 @@
 +// Kirikiroid2-Web local story port. Commands use fixed numeric parameters.
 +// Game script and dialogue stay in this VM.
 +(() => {
@@ -778,7 +1109,16 @@ new file mode 100644
 +  }
 +  // Install before the SDL and OpenAL contexts are created. Preserve the game's
 +  // own mixer levels by routing just the final connection through a master gain.
-+  const masters = new Map();
++  // Keep the destination lookup weak. Volume updates should never be the
++  // only reason an abandoned Web Audio graph remains alive.
++  const masters = new WeakMap(), volumeGains = new Set();
++  function refreshVolume() {
++    for(const ref of volumeGains) {
++      const gain=ref.deref();
++      if(!gain || gain.context.state==='closed') volumeGains.delete(ref);
++      else gain.gain.value=level;
++    }
++  }
 +  let level = Math.max(0,Math.min(100,Number(new URL(location.href).searchParams.get('wdVolume') ?? 100))) / 100;
 +  if (!Number.isFinite(level)) level=1;
 +  if (window.AudioNode && window.AudioDestinationNode) {
@@ -791,8 +1131,14 @@ new file mode 100644
 +        master.gain.value=level;
 +        link.call(master,dest);
 +        masters.set(dest,master);
++        refreshVolume();
++        const ref=typeof WeakRef==='function'?new WeakRef(master):{deref:()=>master};
++        volumeGains.add(ref);
 +        this.context.addEventListener('statechange',()=>{
-+          if (dest.context.state==='closed') masters.delete(dest);
++          if (dest.context.state==='closed') {
++            masters.delete(dest);
++            volumeGains.delete(ref);
++          }
 +        });
 +      }
 +      link.call(this,master,...ports);
@@ -811,23 +1157,44 @@ new file mode 100644
 +    return new Uint8Array(a.buffer);
 +  }
 +  let epoch=0, mounted=false, latest=null, busy=false, revision=0;
++  let acknowledged=0, queued=0, pendingSince=0, timeouts=0;
 +  async function deliver() {
 +    if (busy) return;
 +    busy=true;
 +    try {
 +      while (latest) {
-+        const body=latest;
-+        const res=await fetch('state',{method:'POST',body,cache:'no-store'});
-+        if (!res.ok) throw Error('Story port '+res.status);
-+        if (latest===body) latest=null;
++        // Identity matters. A later heartbeat can carry identical text.
++        const packet=latest;
++        const abort=typeof AbortController==='function'?new AbortController():null;
++        const timer=abort?setTimeout(()=>{timeouts++;abort.abort();},3500):null;
++        pendingSince=Date.now();
++        try {
++          const headers=packet.rev?{'X-WD-Revision':String(packet.rev)}:undefined;
++          const res=await fetch('state',{method:'POST',body:packet.body,headers,cache:'no-store',signal:abort?.signal});
++          if (!res.ok) throw Error('Story port '+res.status);
++          acknowledged=packet.rev;
++          if (latest===packet) latest=null;
++        } finally {
++          if(timer!==null)clearTimeout(timer);
++          pendingSince=0;
++        }
 +      }
 +    } catch (e) {
 +      if (latest) setTimeout(deliver,500);
 +    } finally { busy=false; }
 +  }
-+  // Only the serialized game data crosses the room boundary. A KAGEnv
-+  // bookmark needs its BMP wrapper, so recreate blank pixels locally.
++  // KAGEnv may save the same TextStream with or without a thumbnail.
++  // Reserve 0x0 for bare streams. Keep existing BMP room saves unchanged.
++  function bareStream(bytes) {
++    return bytes.length>=20 && bytes[1]===0xfe &&
++      (bytes[0]===0xff || (bytes[0]===0xfe && bytes[2]===2 && bytes[3]===0xff && bytes[4]===0xfe));
++  }
 +  function archive(bytes) {
++    if(bytes && bytes.length<=1048572 && bareStream(bytes)){
++      const data=new Uint8Array(4+bytes.length);
++      data.set(bytes,4);
++      return data;
++    }
 +    if (!bytes || bytes.length<56) throw Error('Missing room bookmark');
 +    const v=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
 +    const off=v.getUint32(2,true), w=v.getUint32(18,true), h=v.getUint32(22,true);
@@ -844,6 +1211,7 @@ new file mode 100644
 +    if (bytes.length<6||bytes.length>1048576) throw Error('Invalid bookmark length');
 +    const meta=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
 +    const w=meta.getUint16(0,true),h=meta.getUint16(2,true);
++    if(w===0 && h===0 && bareStream(bytes.subarray(4)))return bytes.slice(4);
 +    if(w<1||h<1||w>2048||h>2048) throw Error('Invalid bookmark dimensions');
 +    const off=54+((w*3+3)&~3)*h;
 +    const raw=new Uint8Array(off+bytes.length-4),v=new DataView(raw.buffer);
@@ -865,13 +1233,67 @@ new file mode 100644
 +    active=0;
 +    fetch('room-'+id,{method:'POST',body,cache:'no-store'}).catch(()=>{});
 +  }
++  // Keep diagnostics outside the coalescing story queue. Each marker is
++  // timestamped here, before loopback delivery, so arrival order is immaterial.
++  let action=null, order=0;
++  let probeTimer;
++  function pulse(a,source) {
++    if(a!==action||a?.kind!=='jump'||fault)return;
++    try {
++      const now=Date.now(), memory=window.performance?.memory;
++      const body=['WDPULSE',a.id,source,now,revision,queued,acknowledged,
++        pendingSince?Math.max(0,now-pendingSince):0,timeouts,
++        memory?.usedJSHeapSize||0,memory?.totalJSHeapSize||0].join(':');
++      fetch('state',{method:'POST',body,cache:'no-store'}).catch(()=>{});
++    } catch {}
++  }
++  function armProbe(a,index=0) {
++    if(typeof window.setTimeout!=='function'||index>=3)return;
++    probeTimer=window.setTimeout(()=>{
++      if(a!==action||fault)return;
++      pulse(a,'timer'+index);
++      armProbe(a,index+1);
++    },[500,2000,5500][index]);
++  }
++  function stamp(phase) {
++    try {
++      const a=action;
++      if (!a) return;
++      const body=['WDTRACE',a.kind,a.id,a.step,phase,++order,Date.now()].join(':');
++      fetch('state',{method:'POST',body,cache:'no-store'}).catch(()=>{});
++    } catch {}
++  }
++  function startTrace(kind,id,step) {
++    if(probeTimer!==undefined)clearTimeout(probeTimer);
++    action={kind,id,step,called:false,returned:false,sampled:false,seen:new Set()};
++    stamp('request');
++    if(kind==='jump')pulse(action,'start');
++  }
++  // Only the first occurrence matters. Discard unrelated/late observations.
++  function observe(phase) {
++    if (!action?.returned || action.seen.has(phase)) return;
++    action.seen.add(phase);
++    stamp(phase);
++  }
++  function mark(lines) {
++    const [,kind,id,phase]=lines, a=action;
++    if (!a||a.kind!==kind||String(a.id)!==id) return;
++    if (phase==='call'&&!a.called) a.called=true;
++    else if (a.kind==='jump'&&!a.called&&/^(compact|noCompact|compactError)$/.test(phase)&&!a.prepared) a.prepared=true;
++    else if ((phase==='return'||phase==='threw')&&a.called&&!a.returned) a.returned=true;
++    else if (phase==='poll'&&a.returned&&!a.polled) a.polled=true;
++    else return;
++    stamp(phase);
++    if(kind==='jump'&&phase==='return')armProbe(a);
++  }
 +  // A trapped WASM instance can no longer produce truthful heartbeats.
 +  let fault=false, reported=false;
 +  function reportTrap(data,source) {
 +    if(!mounted||reported)return;
 +    fault=true;
 +    reported=true;
-+    latest='TRAP:'+data+':'+source;
++    stamp('trap');
++    latest={body:'TRAP:'+data+':'+source,rev:0};
 +    deliver();
 +  }
 +  function mainTrap(error) {
@@ -984,9 +1406,13 @@ new file mode 100644
 +    },0);
 +  },true);
 +  window.WDStory = {
++    pulse(id) {
++      if(action?.id===id)pulse(action,'client');
++    },
 +    armPointer(id,step,button) {
 +      if(!mounted||fault||!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(step)||step<0||
 +          ![0,1,2].includes(button))return;
++      startTrace('pointer',id,step);
 +      pointer={id,step,button:[0,2,1][button],down:false};
 +      pointerStage(id,1);
 +    },
@@ -997,7 +1423,7 @@ new file mode 100644
 +    volume(percent) {
 +      if (!Number.isFinite(percent)) return;
 +      level=Math.max(0,Math.min(100,percent))/100;
-+      for (const gain of masters.values()) gain.gain.value=level;
++      refreshVolume();
 +    },
 +    // One-shot local pulse. Only the native engine knows the final game
 +    // coordinates after viewport scaling and any letterboxing.
@@ -1007,6 +1433,7 @@ new file mode 100644
 +    },
 +    user(seq) {
 +      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<0) return;
++      observe('input');
 +      const fs=window.VLFS;
 +      clearTimeout(inputTimer);
 +      fs.registerOverlayFile('/wd-last-input.txt',wide(seq+'\n'));
@@ -1037,7 +1464,7 @@ new file mode 100644
 +          fs.registerOverlayFile('/wd-room.ksd',bytes);
 +        }else fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
 +        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?(hot?2:1):0)+'\n'));
-+      }catch(e){reply(id,new Uint8Array(0));}
++      }catch(e){console.warn('KRKR checkpoint failed preparing',id,load);reply(id,new Uint8Array(0));}
 +    },
 +    finished(bytes) {
 +      const [id,code]=utf16.decode(bytes).trim().split(/\s+/).map(Number);
@@ -1045,9 +1472,15 @@ new file mode 100644
 +      const fs=window.VLFS;
 +      try {
 +        if(code===1)reply(id,archive(fs._entries.get('/wd-room.ksd')?.data));
-+        else if(code!==2)reply(id,new Uint8Array(0));
++        else if(code!==2){
++          console.warn('KRKR checkpoint failed at game API',id,code);
++          reply(id,new Uint8Array(0));
++        }
 +        else active=0;
-+      }catch(e){reply(id,new Uint8Array(0));}
++      }catch(e){
++        console.warn('KRKR checkpoint failed at adapter',id,fs._entries.get('/wd-room.ksd')?.data?.length,e.message);
++        reply(id,new Uint8Array(0));
++      }
 +      fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
 +      fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
 +    },
@@ -1093,9 +1526,10 @@ new file mode 100644
 +      window.wdControl(6,true);
 +      setTimeout(()=>window.wdControl(6,false),65);
 +    },
-+    jump(seq,scene,sample=0) {
++    jump(seq,scene,sample=0,compact=true) {
 +      if (!mounted || fault || !Number.isSafeInteger(seq) || seq<=0 || !Number.isSafeInteger(sample) || sample<0) return;
-+      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'+sample+'\n'));
++      startTrace('jump',seq,seq);
++      window.VLFS.registerOverlayFile('/wd-advance.txt',wide(seq+'\n'+(scene?-2:-1)+'\n'+sample+'\n'+(compact?'':'keep\n')));
 +    },
 +    advance(seq,pages,cautious=false) {
 +      if(!mounted||fault||!Number.isSafeInteger(seq)||seq<=0||![1,2,5].includes(pages))return;
@@ -1113,21 +1547,47 @@ new file mode 100644
 +    write(bytes) {
 +      if(fault)return;
 +      const lines=utf16.decode(bytes).replace(/\r/g,'').replace(/\n$/,'').split('\n');
++      if (lines.length===4&&lines[0]==='WDTRACE') { mark(lines); return; }
++      if (lines.length===4&&lines[0]==='WDACT') {
++        const [,kind,id,event]=lines;
++        if(action?.kind===kind&&String(action.id)===id&&
++           /^(controls|hovered|bookload|booksave|probe|resume|page|voted|held|resumePoll|released|repoll|empty|selecting|reposted|poll8|poll32|conductorError|selectError|controlError|writeError)$/.test(event))observe(event);
++        return;
++      }
 +      if (lines.length<22) return;
 +      const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt,...items]=lines;
++      const a=action;
++      // Phase 1 only arms a click. A complete sample must be eligible for
++      // the client receipt, even when the mouse-up hook was unavailable.
++      if (a&&!a.sampled&&(a.kind==='jump'?Number(jumpReceipt)===a.id:
++          Number(ticket)===a.id&&(phase==='2'||phase==='3'))) {
++        a.sampled=true;
++        stamp('sample');
++      }
++      if(a?.returned && a.kind==='pointer' && Number(ticket)===a.id) {
++        if(mode==='MENU')observe(tag==='wd-dialog'?'dialog':tag==='wd-transition'?'transition':'menu');
++        else if(mode==='WAIT')observe('waiting');
++        else if(mode==='RUN')observe('running');
++        else if(mode==='CHOICE')observe('choice');
++        else if(mode==='BLOCK')observe('blocked');
++      }
 +      if(opening && mode!=='RUN' && mode!=='INTRO') endOpening();
 +      movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? [Number(line),Number(pos)] : null;
 +      canAdvance=confirm==='1';
 +      epoch=mode==='CHOICE'?Number(branch):0;
 +      // Compare the rendered TJS character sequence, never canvas pixels.
-+      const message=new TextEncoder().encode(dialogue);
 +      const rev=++revision;
-+      crypto.subtle.digest('SHA-256',message).then(buf=>{
++      const submit=hash=>{
 +        if (rev!==revision||fault) return;
-+        const hash=Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('');
-+        latest=[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt].join(':')+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t');
++        queued=rev;
++        latest={rev,body:[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt].join(':')+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t')};
 +        deliver();
-+      });
++      };
++      // The empty string always has the same SHA-256 digest. RUN and
++      // choice receipts need no asynchronous turn to compute it.
++      if(!dialogue)submit('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
++      else crypto.subtle.digest('SHA-256',new TextEncoder().encode(dialogue)).then(buf=>
++        submit(Array.from(new Uint8Array(buf),n=>n.toString(16).padStart(2,'0')).join('')));
 +    }
 +  };
 +})();
@@ -1142,7 +1602,6 @@ new file mode 100644
 +  target.dispatchEvent(event);
 +};
 diff --git a/platforms/web/vlfs.js b/platforms/web/vlfs.js
-index 914c5c7..5f0b6b0 100644
 --- a/platforms/web/vlfs.js
 +++ b/platforms/web/vlfs.js
 @@ -806,6 +806,8 @@

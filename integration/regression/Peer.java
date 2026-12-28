@@ -23,6 +23,7 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
+import static org.lwjgl.glfw.GLFW.*;
 
 @Mod(value="wdtest",dist=Dist.CLIENT)
 public final class Peer {
@@ -39,6 +40,7 @@ public final class Peer {
     private static boolean sent(String s){return Files.isRegularFile(DIR.resolve(s));}
     private static void signal(String key)throws IOException{Files.writeString(DIR.resolve(key),"ok");}
     private static boolean click(Minecraft mc,String text){
+        if(mc.screen==null)return false;
         for(var w:mc.screen.children())if(w instanceof Button b&&b.active&&text.equals(b.getMessage().getString())){b.onPress();return true;}
         return false;
     }
@@ -289,7 +291,7 @@ public final class Peer {
         if(browser!=null&&!browser.hasClosed()){
             frames++;
             var s=browser.storyState;
-            if(frames==130||frames==415||frames==1230){
+            if(!BACKGROUND&&(frames==130||frames==415||frames==1230)){
                 inspect();snap(mc,"engine-"+PH+"-"+instance+"-"+frames);
             }
             if(s!=null&&!s.toString().equals(last)){
@@ -472,11 +474,23 @@ public final class Peer {
         catch(IOException ex){ex.printStackTrace();}
         mc.stop();
     }
+    private static final boolean BACKGROUND=Peer.class.getResource("/wdtest.background.json")!=null;
+    private int backgroundTicks;
+    private void verifyWindow(Minecraft mc){
+        long window=mc.getWindow().getWindow();
+        if(glfwGetWindowAttrib(window,GLFW_VISIBLE)==GLFW_TRUE)glfwHideWindow(window);
+        boolean hidden=glfwGetWindowAttrib(window,GLFW_VISIBLE)==GLFW_FALSE;
+        boolean focus=glfwGetWindowAttrib(window,GLFW_FOCUSED)==GLFW_TRUE;
+        int cursor=glfwGetInputMode(window,GLFW_CURSOR);
+        if(backgroundTicks++%400==0)log("background hidden="+hidden+" focused="+focus+" cursor="+cursor);
+        check(hidden&&!focus&&(cursor==GLFW_CURSOR_NORMAL||cursor==GLFW_CURSOR_HIDDEN),"unexpected pointer capture or visible window");
+    }
     void tick(ClientTickEvent.Post event){
         if(done)return;
         Minecraft mc=Minecraft.getInstance();
         try{
             check((System.nanoTime()-boot)<3200000000000L&&!sent("abort-"+PH),"timeout or abort");
+            if(BACKGROUND)verifyWindow(mc);
 
             if(ticks++%600==599)log("waiting stage="+stage+" screen="+mc.screen+" state="+(browser==null?null:browser.storyState));
             if(stage==0){

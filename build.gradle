@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.141'
 }
 group = 'net.montoyo.wd'
-version = '2.6.2'
+version = '2.6.3'
 base.archivesName = 'WebDisplay-KRKR'
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 neoForge {
@@ -28,7 +28,24 @@ tasks.withType(AbstractArchiveTask).configureEach {
     preserveFileTimestamps = false
     reproducibleFileOrder = true
 }
+// Package the player and its matching JS/UI together, including on offline installs.
+def engineFile = file(providers.gradleProperty('krkrEngine').getOrElse('libs/index.wasm'))
+def playerFiles = [
+    (engineFile): '60327d984d37f8b07b242830a71566fffcbeb895ff98c3d2fa466ff9232a3b6e',
+    (file('src/main/resources/krkr/index.js')): 'd1cbd7b7ed4e7ed67824d96b0094058339f5b28b60510c53385c7c1efdd291b1',
+    (file('src/main/resources/krkr/assets.zip')): '409265dc59ceb1da717f73e38629a821c44c1d8b1ef5c6cf46ae01e12e9787ea'
+]
+sourceSets.main.resources.exclude('krkr/index.wasm')
 processResources {
+    inputs.property('playerDigests', playerFiles.values().toList())
+    from(engineFile) { into 'krkr'; rename { 'index.wasm' } }
+    doFirst {
+        playerFiles.each { path, expected ->
+            if (!path.isFile()) throw new GradleException("Missing $path.name. See BUILDING.md for -PkrkrEngine.")
+            def actual = java.security.MessageDigest.getInstance('SHA-256').digest(path.bytes).encodeHex().toString()
+            if (actual != expected) throw new GradleException("Unexpected player file: $path.name")
+        }
+    }
     from('mcef/src/main/resources') { include 'assets/mcef/**', 'mcef.mixins.json' }
 }
 jar {
@@ -80,14 +97,9 @@ tasks.register('checkGalLibrary', JavaExec) {
 }
 tasks.named('check') { dependsOn 'checkGalLibrary' }
 
-// Isolate the mock HTTPS handler in a disposable JVM, using a locally supplied engine fixture.
 tasks.register('checkEngineCache', JavaExec) {
     dependsOn 'testClasses'
     classpath = sourceSets.test.output + sourceSets.main.output
     mainClass = 'net.montoyo.wd.gal.GalRuntimeChecks'
-    doFirst {
-        def wasm = providers.gradleProperty('wasmFixture').orNull
-        if (!wasm || !file(wasm).isFile()) throw new GradleException('Specify -PwasmFixture=<matching index.wasm>')
-        args file(wasm).absolutePath
-    }
 }
+tasks.named('check') { dependsOn 'checkEngineCache' }

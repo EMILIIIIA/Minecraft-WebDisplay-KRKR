@@ -1,8 +1,8 @@
 # 安装与构建
 
-## 客户端下载失败时
+## 客户端安装与恢复
 
-以下路径以 Minecraft 实例目录为准。独立服跳过这两项。正常联网时客户端会自动下载并校验。
+以下路径以 Minecraft 实例目录为准。独立服跳过这两项。浏览器首次安装需要网络，KRKR 引擎随 JAR 提供。
 
 ### 浏览器
 
@@ -17,14 +17,14 @@ SHA-256  c489f316efc1eab60e2d3c7b5af6b6431d1216581d21dfd0e54ff6e6248e32a7
 
 ### KRKR 引擎
 
-引擎大小为 22,666,739 字节。客户端先校验本机缓存，需要联网时依次尝试[固定构建](https://66c8e44b.krkr2-pages.pages.dev/index.wasm)和[主站备用地址](https://krkr2.fenghengzhi.com/index.wasm?v=40426910458-1)。首轮失败后按相同顺序重试一次。两个地址均由[上游项目](https://github.com/fenghengzhi/kirikiroid2-web/actions/runs/40426910458)维护。下载失败时，点击聊天里的链接获取文件，再点“复制目录”。也可以在 Gal → 恢复 → 引擎安装说明 重新查看。将文件命名为 `index.wasm`，放入下列位置，选择 Gal → 恢复 → 仅重连我。若主站已换版，请使用固定构建或同哈希备份。旧版 2.4.0-krkr.19 JAR 内的 `krkr/index.wasm` 也可在校验后使用。
+2.6.3 包含配套引擎（22,682,617 字节）。首次打开 Gal 时客户端校验缓存，必要时从 JAR 解包到同目录的临时文件，校验通过后替换旧文件。安装失败时检查磁盘空间、缓存目录权限以及 JAR 是否完整，再选择 Gal → 恢复 → 仅重连我。
 
 ```text
 config/webdisplay-krkr/.runtime/index.wasm
-SHA-256  be071f45c31ffe5f850d98e0241ca9ff2d7c5187abf4afb043ad8cab42aa0a7d
+SHA-256  60327d984d37f8b07b242830a71566fffcbeb895ff98c3d2fa466ff9232a3b6e
 ```
 
-网页脚本与引擎版本配套，校验失败时本机不会运行新下载的文件。普通网页不依赖这个文件。PowerShell 可用 `Get-FileHash -Algorithm SHA256 -LiteralPath 文件路径` 复核。
+网页脚本与引擎版本配套，校验失败时客户端会中止加载。普通网页不依赖这个文件。PowerShell 可用 `Get-FileHash -Algorithm SHA256 -LiteralPath 文件路径` 复核。
 
 ## 从源码构建
 
@@ -32,13 +32,15 @@ SHA-256  be071f45c31ffe5f850d98e0241ca9ff2d7c5187abf4afb043ad8cab42aa0a7d
 
 把 Minecraft 1.21.1 的 NeoForge 版 [Jade](https://www.curseforge.com/minecraft/mc-mods/jade) 15.11.0 和 [Sable](https://github.com/ryanhcode/sable) 2.0.6 分别放在 `libs/jade.jar` 和 `libs/sable.jar`，也可以使用下面的路径参数。构建会从 Sable 的嵌套 JAR 读取 Companion。两者仅用于编译可选适配，运行时可不装。在本次编译使用的模组元数据中，Jade 标为 CC-BY-NC-SA-4.0，Sable 标为 PolyForm Shield 1.0.0。请从相应项目获取依赖。
 
+从 2.6.3 正式 JAR 中按 ZIP 格式取出 `krkr/index.wasm`，放在 `libs/index.wasm`，也可以指定 `-PkrkrEngine`。Git 中保留源码补丁，生成的 WASM 只随 JAR 提供。自行编译、修改或替换播放器请参阅[引擎构建说明](engine-patches/README.md)。
+
 ```powershell
 .\gradlew.bat build
 # 使用自定义依赖路径时
-.\gradlew.bat "-PjadeJar=D:\deps\jade.jar" "-PsableJar=D:\deps\sable.jar" build
+.\gradlew.bat "-PjadeJar=D:\deps\jade.jar" "-PsableJar=D:\deps\sable.jar" "-PkrkrEngine=D:\deps\index.wasm" build
 ```
 
-Linux 和 macOS 可用 `./gradlew`。成品在 `build/libs/WebDisplay-KRKR-2.6.2.jar`。构建包含游戏库入口识别、书签、剧情状态、语言资源和贴图检查。正式更新实例时退出游戏，删除旧模组 JAR 后放入新文件，无需保留 `.disabled` 副本。
+Linux 和 macOS 可用 `./gradlew`。成品在 `build/libs/WebDisplay-KRKR-2.6.3.jar`。构建包含游戏库入口识别、书签、剧情状态、语言资源和贴图检查。正式更新实例时退出游戏，删除旧模组 JAR 后放入新文件，无需保留 `.disabled` 副本。
 
 ## 替换 MCEF
 
@@ -49,5 +51,5 @@ Linux 和 macOS 可用 `./gradlew`。成品在 `build/libs/WebDisplay-KRKR-2.6.2
 ## 验证
 
 - 使用 `./gradlew :mcef:launcherChecks :mcef:runtimeChecks -PlauncherRuntime=<已展开的windows_amd64目录> -PwindowsArchive=<完整压缩包路径>` 验证 Windows 启动和安装。测试会使用隔离目录。
-- 使用 `./gradlew checkEngineCache -PwasmFixture=<已验证的index.wasm路径>` 离线测试固定构建优先、主站回退、超时、截断、哈希错误、临时文件清理与手动安装恢复。
+- `./gradlew checkEngineCache` 离线验证首次安装、缓存复用、旧版替换、截断、超长、哈希错误和临时文件清理。`node integration/regression/RoomStreams.cjs` 检查书签读写及异常输入。
 - [独立服双客户端回归](integration/dedicated/README.md)会检查服务端类加载、游戏传输、多人同步和退出恢复。测试脚本只用于本地环境，游戏、存档和测试运行目录不随源码提供。

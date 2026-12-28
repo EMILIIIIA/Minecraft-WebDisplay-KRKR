@@ -1,0 +1,316 @@
+diff --git a/cpp/core/environ/cocos2d/MainScene.cpp b/cpp/core/environ/cocos2d/MainScene.cpp
+index c8a40ef..b661e27 100644
+--- a/cpp/core/environ/cocos2d/MainScene.cpp
++++ b/cpp/core/environ/cocos2d/MainScene.cpp
+@@ -548,6 +548,13 @@ public:
+
+     void onMouseDownEvent(Event *_e) {
+         EventMouse *e = static_cast<EventMouse *>(_e);
++#ifdef __EMSCRIPTEN__
++        // GLViewImpl dispatches touch first, then the matching mouse edge.
++        // A swallowed touch belongs to the toolbar or a UI form. Do not
++        // let its duplicate mouse press advance the underlying KAG window.
++        if(e->getMouseButton() == EventMouse::MouseButton::BUTTON_LEFT &&
++           _touches.empty()) return;
++#endif
+         Vec2 pt = mouseEventWorldPoint(e);
+         switch(e->getMouseButton()) {
+             case EventMouse::MouseButton::BUTTON_LEFT:
+@@ -572,6 +579,10 @@ public:
+
+     void onMouseUpEvent(Event *_e) {
+         EventMouse *e = static_cast<EventMouse *>(_e);
++#ifdef __EMSCRIPTEN__
++        if(e->getMouseButton() == EventMouse::MouseButton::BUTTON_LEFT &&
++           !MouseEventOwnsCurrentPress) return;
++#endif
+         Vec2 pt = mouseEventWorldPoint(e);
+         switch(e->getMouseButton()) {
+             case EventMouse::MouseButton::BUTTON_LEFT:
+diff --git a/cpp/core/environ/ui/GameMainMenu.cpp b/cpp/core/environ/ui/GameMainMenu.cpp
+index 83a4f4a..e2a9703 100644
+--- a/cpp/core/environ/ui/GameMainMenu.cpp
++++ b/cpp/core/environ/ui/GameMainMenu.cpp
+@@ -6,6 +6,10 @@
+ #include "base/CCEventDispatcher.h"
+ #include "base/CCEventListenerTouch.h"
+ #include "2d/CCActionInterval.h"
++#ifdef __EMSCRIPTEN__
++#include "2d/CCLabel.h"
++#include "2d/CCLayer.h"
++#endif
+ #include "TickCount.h"
+ #include "MenuItemIntf.h"
+ #include "InGameMenuForm.h"
+@@ -57,6 +61,42 @@ bool TVPGameMainMenu::init() {
+     addChild(_root);
+
+     _handler = reader.findController("handler");
++#ifdef __EMSCRIPTEN__
++    // The Web renderer can draw the CSB bar but not its mobile sprites.
++    // Provide text and hit boxes in the actual Cocos widget tree so a
++    // resize, a drag, and the native touch dispatcher all use one layout.
++    constexpr const char *names[] = {"btn_gamemenu", "btn_window", "btn_mousemode",
++                                     "btn_keyboard", "btn_exit"};
++    constexpr const char *titles[] = {"游戏菜单", "窗口", "鼠标模式", "键盘", "退出游戏"};
++    const float span = size.width / 5;
++    for(int i=0; i<5; ++i) {
++        auto *button = reader.findWidget(names[i]);
++        if(!button) continue;
++        button->ignoreContentAdaptWithSize(false);
++        button->setAnchorPoint(Vec2::ZERO);
++        button->setContentSize(Size(span, size.height));
++        button->setPosition(Vec2(i * span, 0));
++        auto *bg = LayerColor::create(Color4B(28, 38, 52, 255), span - 2, size.height);
++        button->addChild(bg, 10);
++        auto *label = Label::createWithTTF(titles[i], "DroidSansFallback.ttf", 31);
++        if(!label) label = Label::createWithSystemFont(titles[i], "sans-serif", 31);
++        if(label) {
++            label->setPosition(Vec2(span / 2, size.height / 2));
++            label->setColor(i == 4 ? Color3B(255, 171, 157) : Color3B(235, 243, 255));
++            button->addChild(label, 11, "web-caption");
++        }
++    }
++    _handler_inactive_opacity = std::max<GLubyte>(_handler_inactive_opacity, 104);
++    _handler->setCascadeOpacityEnabled(true);
++    _handler->setContentSize(Size(32, 32));
++    _handler->setPosition(Vec2(size.width - 32, size.height));
++    _handler->addChild(LayerColor::create(Color4B(24, 41, 59, 255), 32, 32), 5);
++    for(int i=0; i<3; ++i) {
++        auto *bar = LayerColor::create(Color4B::WHITE, 20, 3);
++        bar->setPosition(Vec2(6, 7 + 7 * i));
++        _handler->addChild(bar, 6);
++    }
++#endif
+     //_handler_inactive_opacity = _handler->getOpacity();
+     _eventDispatcher->removeEventListenersForTarget(_handler);
+     EventListenerTouchOneByOne *listener = EventListenerTouchOneByOne::create();
+@@ -87,15 +127,23 @@ bool TVPGameMainMenu::init() {
+     reader.findWidget("btn_gamemenu")->addClickEventListener([this](Ref *) {
+         iTJSDispatch2 *menuobj =
+             TVPGetMenuDispatch((tjs_intptr_t)TVPGetActiveWindow());
+-        if(!menuobj)
++        if(!menuobj) {
++            shrink();
+             return;
+-        tTJSNI_MenuItem *menu;
++        }
++        tTJSNI_MenuItem *menu = nullptr;
+         menuobj->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
+                                        tTJSNC_MenuItem::ClassID,
+                                        (iTJSNativeInstance **)&menu);
+-        if(!menu->GetChildren().empty())
+-            TVPMainScene::GetInstance()->pushUIForm(
+-                TVPInGameMenuForm::create("GameMenu", menu));
++        if(menu && !menu->GetChildren().empty()) {
++#ifdef __EMSCRIPTEN__
++            const char *title = "游戏菜单";
++#else
++            const char *title = "GameMenu";
++#endif
++            if(auto *form = TVPInGameMenuForm::create(title, menu))
++                TVPMainScene::GetInstance()->pushUIForm(form);
++        }
+         shrink();
+     });
+
+diff --git a/cpp/core/environ/ui/InGameMenuForm.cpp b/cpp/core/environ/ui/InGameMenuForm.cpp
+index cbbcf54..a5eb3a0 100644
+--- a/cpp/core/environ/ui/InGameMenuForm.cpp
++++ b/cpp/core/environ/ui/InGameMenuForm.cpp
+@@ -7,6 +7,9 @@
+ #include "ui/UIHelper.h"
+ #include "tjsGlobalStringMap.h"
+ #include "csd/CsdUIFactory.h"
++#ifdef __EMSCRIPTEN__
++#include "2d/CCLayer.h"
++#endif
+
+ using namespace cocos2d;
+ using namespace cocos2d::ui;
+@@ -15,7 +18,57 @@ TVPInGameMenuForm *TVPInGameMenuForm::create(const std::string &title,
+                                              tTJSNI_MenuItem *item) {
+     auto *ret = new TVPInGameMenuForm;
+     ret->autorelease();
+-    ret->initFromFile(Csd::createNaviBar(), Csd::createListView(), nullptr);
++#ifdef __EMSCRIPTEN__
++    // Lay out the form in the current viewport. The mobile template uses
++    // portrait dimensions and centre anchors even on a landscape canvas.
++    auto viewport = TVPMainScene::GetInstance()->getUINodeSize();
++    if(viewport.width <= 0 || viewport.height <= 0) return nullptr;
++    const float scale = std::min(viewport.width / 720.f, viewport.height / 960.f);
++    const float w = viewport.width / scale, h = viewport.height / scale;
++    const float barHeight = 112;
++    auto *nav = Widget::create();
++    nav->setAnchorPoint(Vec2::ZERO);
++    nav->setPosition(Vec2(0, (h - barHeight) * scale));
++    nav->setContentSize(Size(w, barHeight));
++    nav->setScale(scale);
++    auto *bg = LayerColor::create(Color4B(28, 38, 52, 255), w, barHeight);
++    bg->setName("background");
++    nav->addChild(bg);
++    auto caption = [&](const char *name, float x, float width) {
++        auto *button = Button::create();
++        button->setName(name);
++        button->ignoreContentAdaptWithSize(false);
++        button->setContentSize(Size(width, barHeight));
++        button->setPosition(Vec2(x, barHeight/2));
++        button->setTitleFontName("DroidSansFallback.ttf");
++        button->setTitleFontSize(44);
++        nav->addChild(button, 1);
++        return button;
++    };
++    auto *back = caption("left", 114, 228);
++    back->setTitleText("<  返回");
++    back->setTitleColor(Color3B(159, 220, 250));
++    caption("title", w/2, w - 456);
++    auto *body = Csd::createListView();
++    body->setContentSize(Size(w, h - barHeight));
++    body->setAnchorPoint(Vec2::ZERO);
++    body->setScale(scale);
++    body->setPosition(Vec2::ZERO);
++    body->addChild(LayerColor::create(Color4B(36, 46, 60, 255), w, h - barHeight), -1);
++#else
++    auto *nav = Csd::createNaviBar();
++    auto *body = Csd::createListView();
++#endif
++    if(!item || !ret->initFromFile(nav, body, nullptr)
++       || !ret->_list)
++        return nullptr;
++#ifdef __EMSCRIPTEN__
++    ret->setContentSize(viewport);
++    ret->_list->setContentSize(body->getContentSize());
++    ret->_list->setItemsMargin(2);
++    ret->_list->setBounceEnabled(false);
++    ret->_list->setClippingEnabled(true);
++#endif
+     ret->initMenu(title, item);
+     return ret;
+ }
+@@ -58,8 +111,13 @@ void TVPInGameMenuForm::initMenu(const std::string &title,
+         subitem->GetCaption(caption);
+         if(caption.IsEmpty() || caption == TJS_W("+"))
+             continue;
+-        _list->pushBackCustomItem(
+-            createMenuItem(idx, subitem, caption.AsStdString()));
++        auto label = caption.AsStdString();
++#ifdef __EMSCRIPTEN__
++        // Mobile checkbox sprites can be missing in the web build.
++        if(subitem->GetChecked() && caption != seperator)
++            label = "[x] " + label;
++#endif
++        _list->pushBackCustomItem(createMenuItem(idx, subitem, label));
+         if(caption != seperator)
+             ++idx;
+     }
+@@ -73,11 +131,18 @@ TVPInGameMenuForm::createMenuItem(int idx, tTJSNI_MenuItem *item,
+     if(!item->GetChildren().empty()) {
+         ret = CreatePreferenceItem<tPreferenceItemSubDir>(idx, size, caption);
+         ret->addClickEventListener([=](Ref *) {
+-            TVPMainScene::GetInstance()->pushUIForm(create(caption, item));
++            if(auto *child = create(caption, item))
++                TVPMainScene::GetInstance()->pushUIForm(child);
+         });
+     } else if(item->GetGroup() > 0 || item->GetRadio()) {
+         auto getter = [=]() -> bool { return item->GetChecked(); };
+         auto setter = [=](bool) {
++#ifdef __EMSCRIPTEN__
++            if(item->GetRadio() && item->GetChecked()) {
++                TVPMainScene::GetInstance()->popAllUIForm();
++                return;
++            }
++#endif
+             item->OnClick();
+             TVPMainScene::GetInstance()->popAllUIForm();
+         };
+@@ -113,6 +178,6 @@ TVPInGameMenuForm::createMenuItem(int idx, tTJSNI_MenuItem *item,
+ }
+
+ void TVPShowPopMenu(tTJSNI_MenuItem *menu) {
+-    TVPMainScene::GetInstance()->pushUIForm(
+-        TVPInGameMenuForm::create(std::string(), menu));
++    if(auto *form = TVPInGameMenuForm::create(std::string(), menu))
++        TVPMainScene::GetInstance()->pushUIForm(form);
+ }
+diff --git a/cpp/core/environ/ui/csd/CsdUIFactory.h b/cpp/core/environ/ui/csd/CsdUIFactory.h
+index fa075fd..3cff06c 100644
+--- a/cpp/core/environ/ui/csd/CsdUIFactory.h
++++ b/cpp/core/environ/ui/csd/CsdUIFactory.h
+@@ -624,6 +624,7 @@ namespace Csd {
+
+         // 创建 ListView
+         const auto listView = ListView::create();
++        listView->setName("list");
+         listView->setDirection(ListView::Direction::VERTICAL);
+         listView->setBounceEnabled(true);
+         listView->setTouchEnabled(true);
+diff --git a/cpp/core/visual/RenderManager.cpp b/cpp/core/visual/RenderManager.cpp
+index d5e6371..7561bca 100644
+--- a/cpp/core/visual/RenderManager.cpp
++++ b/cpp/core/visual/RenderManager.cpp
+@@ -1,4 +1,7 @@
+ #include "RenderManager.h"
++#ifdef __EMSCRIPTEN__
++#include <emscripten/threading.h>
++#endif
+ #include "renderer/CCTexture2D.h"
+ typedef cocos2d::Texture2D::PixelFormat CCPixelFormat;
+ #include "MsgIntf.h"
+@@ -446,7 +449,25 @@ bool tTVPBitmap::Is8bit() const {
+
+ static std::vector<iTVPTexture2D *> _toDeleteTextures;
+
++#ifdef __EMSCRIPTEN__
++// Large synchronous seeks can allocate many screens before the next frame.
++// Only reclaim retired textures on the main thread, outside the bitmap lock.
++void TVPWebRecycleBeforeBitmap() {
++    if(emscripten_is_main_runtime_thread() && _toDeleteTextures.size() >= 12)
++        iTVPTexture2D::RecycleProcess();
++}
++#endif
++
+ void iTVPTexture2D::RecycleProcess() {
++#ifdef __EMSCRIPTEN__
++    static bool draining = false;
++    if(draining || _toDeleteTextures.empty()) return;
++    draining = true;
++    std::vector<iTVPTexture2D *> retired;
++    retired.swap(_toDeleteTextures);
++    for(auto *tex : retired) delete tex;
++    draining = false;
++#else
+     // Keep the range-for snapshot followed by clear(): deletion may re-enter
+     // Release(), but the native implementation neither swaps the queue nor
+     // protects its iterators. A reentrant append is therefore discarded at
+@@ -456,6 +477,7 @@ void iTVPTexture2D::RecycleProcess() {
+         delete tex;
+     }
+     _toDeleteTextures.clear();
++#endif
+ }
+ static tTVPAtExit TVPReleaseTexture2D(TVP_ATEXIT_PRI_RELEASE + 500,
+                                       iTVPTexture2D::RecycleProcess);
+diff --git a/cpp/core/visual/impl/BitmapBitsAlloc.cpp b/cpp/core/visual/impl/BitmapBitsAlloc.cpp
+index 009a3f5..4bbf5c9 100644
+--- a/cpp/core/visual/impl/BitmapBitsAlloc.cpp
++++ b/cpp/core/visual/impl/BitmapBitsAlloc.cpp
+@@ -6,6 +6,9 @@
+ #include "SysInitIntf.h"
+ #include "EventIntf.h"
+ #include "DebugIntf.h"
++#ifdef __EMSCRIPTEN__
++extern void TVPWebRecycleBeforeBitmap();
++#endif
+
+ class BasicAllocator : public iTVPMemoryAllocator {
+ public:
+@@ -133,6 +136,9 @@ void *tTVPBitmapBitsAlloc::Alloc(tjs_uint size, tjs_uint width,
+                                  tjs_uint height) {
+     if(size == 0)
+         return nullptr;
++#ifdef __EMSCRIPTEN__
++    if(size >= 1024 * 1024) TVPWebRecycleBeforeBitmap();
++#endif
+     tTJSCriticalSectionHolder Lock(AllocCS); // Lock
+
+     InitializeAllocator();

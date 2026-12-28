@@ -7,15 +7,23 @@ global.wdStoryActive = 0;
 global.wdStoryApplied = 0;
 global.wdEnteredStory = false;
 global.wdStoryField = function(value) {
-    return (""+value).split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
+    var text=""+value;
+    if(text.indexOf("\n")<0 && text.indexOf("\r")<0 && text.indexOf("\t")<0)return text;
+    return text.split("\n").join(" ").split("\r").join(" ").split("\t").join(" ");
 };
 global.wdStoryDialogue = function(k) {
     // KAGEnv can run an entire chapter inside a single [envplay] tag.
     // Read only semantic redraw operations. Object handles vary by process.
     var seq = k.current.redrawTextStates, text = "";
     for (var i=0; i<seq.count && i<4096; i++) {
-        var op = [];
-        op.assign(seq[i]);
+        // Ordinary redraw commands are arrays. Read them in place for this
+        // sample only; do not copy or retain a page of commands on every tick.
+        var op=seq[i];
+        if(!(op instanceof "Array")){
+            var copy=[];
+            copy.assign(op);
+            op=copy;
+        }
         if (op[0]=="clear") text="";
         if (op[0]=="processName" || op[0]=="processCh") text+=op[1];
     }
@@ -25,6 +33,7 @@ global.wdStoryDialogue = function(k) {
 // executable script can be supplied in a room command.
 global.wdRoomSerial=0;
 global.wdLoaded=0;
+global.wdRestoreEcho=0;
 global.wdColdMenu=false;
 global.wdMenuWarming=0;
 global.wdProbeId=0;
@@ -50,17 +59,23 @@ global.wdRoomTick=function(k,mode) {
             wdEndJump();
             global.wdProbePage="";
             global.wdStoryActive=0;
+            wdObserved(4,"bookload");
             k.loadBookMarkFromFile("file://./wd-room.ksd");
             global.wdColdMenu=(load==1);
             global.wdMenuWarming=0;
             global.wdLoaded=serial;
+            global.wdRestoreEcho=2;
             global.wdStoryLast="";
             result=2;
         } else {
-            k.saveBookMarkToFile("file://./wd-room.ksd");
-            result=1;
+            wdObserved(8,"booksave");
+            if(typeof k.saveBookMarkToFile!="Object")result=-1;
+            else {
+                k.saveBookMarkToFile("file://./wd-room.ksd");
+                result=1;
+            }
         }
-    } catch(e) { result=0; }
+    } catch(e) { result=load?-2:-3; }
     var reply=[serial,result];
     reply.save("file://./wd-room-status.txt");
     return 1;
@@ -100,25 +115,63 @@ global.wdMovieFilter=function(a){
 
     return copy;
 };
+// Store only scalar identities globally. A returning window/conductor can
+// still own our hooks, so never capture the hook itself as the original.
+global.wdOwnerSerial=0;
+global.wdOwnerKey=function(o){
+    if(typeof o.__wd_ownerId!="Integer")o.__wd_ownerId=++global.wdOwnerSerial;
+    return o.__wd_ownerId;
+};
+global.wdIsOwner=function(o,id){
+    // A native callback can invalidate its receiver before it returns.
+    try{return id>0 && typeof o.__wd_ownerId=="Integer" && o.__wd_ownerId==id;}
+    catch(e){return false;}
+};
 // Capture the original handler per conductor. Replacing the conductor during
 // a transition must never redirect a callback on the old one to the new one.
 global.wdTagFilter=function(a){
-    if(global.wdSeeking && global.wdMovieOwner===this.owner)try{wdSeeMovie(a.tagname);}catch(e){}
-    if(!(global.wdMovieOwner===this.owner) || (!global.wdFast && !global.wdMovieNames.count))
-        return this.saved(...);
-    var tag=a;
-    try{tag=global.wdMovieFilter(a);}catch(e){global.wdMovieNames=[];}
-    return this.saved(tag);
+    if(global.wdSeeking && global.wdIsOwner(this,global.wdMovieOwner))try{wdSeeMovie(a.tagname);}catch(e){}
+    // A game tag can pump the event queue before its layer changes finish.
+    // In particular, do not restore onTag from a nested timer callback.
+    var result;
+    global.wdCallbackDepth++;
+    try{
+        if(!global.wdIsOwner(this,global.wdMovieOwner) || (!global.wdFast && !global.wdMovieNames.count)){
+            result=this.__wd_saved_onTag(...);
+        }else{
+            var tag=a;
+            try{tag=global.wdMovieFilter(a);}catch(e){global.wdMovieNames=[];}
+            result=this.__wd_saved_onTag(tag);
+        }
+    }catch(e){global.wdCallbackDepth--;throw e;}
+    global.wdCallbackDepth--;
+    return result;
 };
 global.wdEnsureMovies=function(c){
-    if(global.wdMovieOwner===c || typeof c.onTag!="Object")return;
+    if(wdIsOwner(c,global.wdMovieOwner) || typeof c.onTag!="Object")return;
     global.wdMovieNames=[];
-    var context=%["owner"=>c,"saved"=>(c.onTag incontextof c)];
-    c.onTag=global.wdTagFilter incontextof context;
-    global.wdMovieOwner=c;
+    var id=wdOwnerKey(c), hook=(global.wdTagFilter incontextof c);
+    if(!(c.onTag===hook)){
+        // Bind both slots to c for TJS self-reference compensation. No back-pointing context.
+        c.__wd_saved_onTag=(c.onTag incontextof c);
+        c.onTag=hook;
+    }
+    global.wdMovieOwner=id;
 };
-global.wdMovieOwner=void;
+global.wdMovieOwner=0;
+// Restore only our own filter, on the live conductor, outside tag dispatch.
+// Keep it through a seek and through the last deferred movie deletion.
+global.wdReleaseMovies=function(c){
+    if(!global.wdMovieOwner || global.wdFast || global.wdSeeking || global.wdMovieNames.count)return;
+    if(!wdIsOwner(c,global.wdMovieOwner))return;
+    if(c.onTag===(global.wdTagFilter incontextof c)){
+        c.onTag=c.__wd_saved_onTag;
+        c.__wd_saved_onTag=void;
+    }
+    global.wdMovieOwner=0;
+};
 global.wdControlSerial=0;
+global.wdCompactSerial=0;
 global.wdJumpReceipt=0;
 global.wdPages=0;
 global.wdFast=false;
@@ -172,23 +225,107 @@ global.wdPointerPhase=0;
 global.wdPointerPolls=0;
 global.wdPointerAge=0;
 global.wdPointerMode="";
-global.wdPointerOwner=void;
+global.wdPointerOwner=0;
 global.wdPointerHandled=0;
+// Confirmation dialogs can dismiss before the replacement page is ready.
+// Keep only a ticket and a scalar page key, never a window or dialog.
+global.wdDialogTicket=0;
+global.wdDialogPage="";
+global.wdDialogBlankPolls=0;
+global.wdSettling=function(k,c,mode,dialogue,chart){
+    if(!global.wdDialogTicket)return false;
+    if(mode!="WAIT" || k.skipMode || k.autoMode || wdModal(k) ||
+       (global.wdPointerPhase==1 && (global.wdPointerAge>0 ||
+        global.wdPointerHandled==global.wdDialogTicket))){
+        global.wdDialogPage="";
+        return true;
+    }
+    // The same conductor position can span a blank fade, text reveal
+    // and the actual restored page. Never block input or state sampling.
+    // Also allow games with a genuinely blank wait to regain controls.
+    if(dialogue=="" && ++global.wdDialogBlankPolls<=120){
+        global.wdDialogPage="";
+        return true;
+    }
+    var page=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,c.lastTagName,chart,dialogue].join("\t");
+    if(page!=global.wdDialogPage){
+        global.wdDialogPage=page;
+        return true;
+    }
+    global.wdDialogPage="";
+    global.wdDialogTicket=0;
+    return false;
+};
 // Some KAG windows expose the native mouse-up method. Observe it without
 // replacing the layer click handler or changing the original return value.
+// Native UI callbacks can pump the timer, replace the window or throw.
+// Use a scalar nesting depth, independent of wdInPoll (used by shortcuts).
+// Local diagnostics share only the existing in-process status writer.
+// No game field, exception text or object is retained in a marker.
+global.wdNextPollId=0;
+global.wdNextPollKind="";
+// Report at most one occurrence of each adapter operation per action.
+// These observations do not acknowledge a click or reset the heartbeat.
+global.wdWatchId=0;
+global.wdWatchKind="";
+global.wdWatchMask=0;
+global.wdAfterRun=0;
+global.wdKeepCache=false;
+global.wdLiveScene=0;
+global.wdSampleAfterTurn=0;
+global.wdObserved=function(bit,name){
+    if(!global.wdWatchId || (global.wdWatchMask & bit))return;
+    global.wdWatchMask|=bit;
+    try{
+        var note=["WDACT",global.wdWatchKind,global.wdWatchId,name];
+        note.save("file://./wd-story.txt");
+    }catch(e){}
+};
+global.wdMark=function(kind,id,phase){
+    if(phase=="return"){
+        global.wdWatchId=id;
+        global.wdWatchKind=kind;
+        global.wdWatchMask=0;
+        global.wdAfterRun=0;
+        global.wdNextPollId=id;
+        global.wdNextPollKind=kind;
+    }
+    try{
+        var note=["WDTRACE",kind,id,phase];
+        note.save("file://./wd-story.txt");
+    }catch(e){}
+};
+global.wdCallbackDepth=0;
 global.wdPointerUp=function(){
-    var id=global.wdPointerId;
-    var value=this.saved(...);
-    if(global.wdPointerOwner===this.owner && id==global.wdPointerId && global.wdPointerPhase==1)
+    var id=global.wdPointerId, owner=global.wdPointerOwner;
+    var pending=global.wdPointerPhase==1 && global.wdIsOwner(this,owner);
+    var value;
+    global.wdCallbackDepth++;
+    if(pending)wdMark("pointer",id,"call");
+    try{value=this.__wd_saved_onMouseUp(...);}
+    catch(e){
+        if(pending)wdMark("pointer",id,"threw");
+        global.wdCallbackDepth--;
+        throw e;
+    }
+    if(pending)wdMark("pointer",id,"return");
+    global.wdCallbackDepth--;
+    // Compare identities only. The old receiver may no longer be readable.
+    if(pending && global.kag===this && owner==global.wdPointerOwner &&
+       id==global.wdPointerId && global.wdPointerPhase==1)
         global.wdPointerHandled=id;
     return value;
 };
 global.wdBindPointer=function(k){
-    if(global.wdPointerOwner===k)return;
+    if(wdIsOwner(k,global.wdPointerOwner))return;
     if(typeof k.onMouseUp!="Object" || !(k.onMouseUp instanceof "Function"))return;
-    var ctx=%["saved"=>(k.onMouseUp incontextof k),"owner"=>k];
-    k.onMouseUp=global.wdPointerUp incontextof ctx;
-    global.wdPointerOwner=k;
+    var id=wdOwnerKey(k), hook=(global.wdPointerUp incontextof k);
+    if(!(k.onMouseUp===hook)){
+        // Bind both slots to k for TJS self-reference compensation. No back-pointing context.
+        k.__wd_saved_onMouseUp=(k.onMouseUp incontextof k);
+        k.onMouseUp=hook;
+    }
+    global.wdPointerOwner=id;
 };
 global.wdPointerTick=function(k,mode){
     var cmd=[];
@@ -197,6 +334,9 @@ global.wdPointerTick=function(k,mode){
     var id=int(cmd[0]),stage=int(cmd[1]);
     if(id<=0 || id<global.wdPointerId)return;
     if(id>global.wdPointerId){
+        global.wdDialogTicket=0;
+        global.wdDialogPage="";
+        global.wdDialogBlankPolls=0;
         global.wdPointerId=id;
         global.wdPointerPhase=0;
         global.wdPointerPolls=0;
@@ -211,7 +351,10 @@ global.wdPointerTick=function(k,mode){
         return;
     }
     if(stage==1){
-        if(!global.wdPointerPhase)try{wdBindPointer(k);}catch(e){}
+        if(!global.wdPointerPhase){
+            if(mode=="MENU" && wdMenuTag(k)=="wd-dialog")global.wdDialogTicket=id;
+            try{wdBindPointer(k);}catch(e){}
+        }
         global.wdPointerPhase=1;
         return;
     }
@@ -249,6 +392,7 @@ global.wdProbeTick=function(k,c,mode,dialogue,chart){
     var cmd=[];
     cmd.load("file://./wd-sync.txt");
     if(cmd.count<2 || int(cmd[0])<=global.wdProbeId)return false;
+    wdObserved(16,"probe");
     var previous=global.wdProbeId, expected=int(cmd[1]);
     global.wdProbeId=int(cmd[0]);
     global.wdStoryLast="";
@@ -286,6 +430,8 @@ global.wdProbeTick=function(k,c,mode,dialogue,chart){
 // Only advance at a real KAG page boundary. In particular, do not force
 // skipMode from inside onPrimaryClickByKey: a page can start a transition,
 // release a layer or change conductors before that call returns.
+// 0 keeps the sample, 1 reports a hold as RUN, 2 discards the sample
+// because a game callback may have changed the page even on error.
 global.wdAdvance=function(k,c,mode,dialogue,chart) {
     if(mode=="MENU" || mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || mode=="PAUSE" || mode=="INTRO"){
         wdResetBatch();
@@ -310,8 +456,10 @@ global.wdAdvance=function(k,c,mode,dialogue,chart) {
         if(mode=="TEXT" && global.wdFast && global.wdReveal && !k.skipMode && !k.autoMode){
             global.wdReveal=false;
             try{
-                if(!k.selectShowing && !k.clickWaiting && !wdModal(k) && typeof k.skipToPage=="Object")
-                    k.skipToPage();
+                if(!k.selectShowing && !k.clickWaiting && !wdModal(k) && typeof k.skipToPage=="Object"){
+                    try{k.skipToPage();}catch(e){}
+                    return 2;
+                }
             }catch(e){}
         }
         return 0;
@@ -321,8 +469,20 @@ global.wdAdvance=function(k,c,mode,dialogue,chart) {
         var cmd=[];
         cmd.load("file://./wd-advance.txt");
         if(cmd.count<2 || int(cmd[0])<=global.wdControlSerial)return 0;
-        global.wdControlSerial=int(cmd[0]);
         var count=int(cmd[1]);
+        // Service a live jump's cache cleanup on its own timer turn. Never
+        // acknowledge the command here. Its probe and page are rechecked on
+        // the next poll, after all references in this stack have unwound.
+        if((count==-1 || count==-2) && cmd.count>2 && int(cmd[2])>0 &&
+           int(cmd[2])==global.wdProbeId && int(cmd[0])!=global.wdCompactSerial &&
+           !wdModal(k) && (global.wdJumpCaps & -count)){
+            global.wdCompactSerial=int(cmd[0]);
+            global.wdKeepCache=cmd.count>3 && cmd[3]=="keep";
+            if(global.wdKeepCache)return -3;
+            try{if(typeof System.doCompact=="Object")return -3;}catch(e){}
+            wdMark("jump",global.wdCompactSerial,"noCompact");
+        }
+        global.wdControlSerial=int(cmd[0]);
         if(count==-1 || count==-2){
             // A consumed serial alone does not establish that skipToStop ran.
             // Recheck the exact KAG page sampled for this live jump.
@@ -330,14 +490,16 @@ global.wdAdvance=function(k,c,mode,dialogue,chart) {
             var expected=cmd.count>2?int(cmd[2]):0;
             var key=[c.curStorage,c.curLabel,c.curLine,c.curPos,c.callStackDepth,c.lastTagName,chart,dialogue].join("\t");
             if(expected && (expected!=global.wdProbeId || key!=global.wdProbePage))return 0;
-            if(!wdModal(k) && (global.wdJumpCaps & -count))try{
-                if(count==-2)k.skipToStop(true,,,true);
-                else k.skipToStop(true);
-                global.wdJumpReceipt=global.wdControlSerial;
-                return 1;
-            }catch(e){}
+            if(!wdModal(k) && (global.wdJumpCaps & -count)){
+                // Let both sampling frames unwind before calling into the
+                // game. No page, conductor or button locals cross the jump.
+                global.wdLiveScene=0;
+                if(expected>0 && count==-2)global.wdLiveScene=global.wdControlSerial;
+                return count;
+            }
             return 0;
         }
+        wdObserved(64,"page");
         global.wdPages=count;
         global.wdCautious=cmd.count>=3 && int(cmd[2])==1;
         global.wdFast=global.wdPages>1 || global.wdCautious;
@@ -359,8 +521,7 @@ global.wdAdvance=function(k,c,mode,dialogue,chart) {
     global.wdReveal=global.wdFast && !global.wdCautious;
     try { k.onPrimaryClickByKey(); }
     catch(e) { wdResetBatch(); }
-    global.wdStoryLast="";
-    return 1;
+    return 2;
 };
 // A movie skip can also cover the short pre-title animation. Resolve the
 // primary action here, on the VM's timer, and never against screen coordinates.
@@ -399,7 +560,7 @@ global.wdLastInput=function(){
 global.wdSeekTick=function(k,c,mode){
     if(!global.wdSeeking)return false;
     if(mode=="MENU" || mode=="CHOICE" || mode=="BLOCK" || mode=="STOP" || k.selectShowing ||
-       k.autoMode || ++global.wdSeekTicks>1800 || !(global.wdMenuOwner===k) ||
+       k.autoMode || ++global.wdSeekTicks>1800 || !wdIsOwner(k,global.wdMenuOwner) ||
        wdLastInput()!=global.wdSeekInput){
         global.wdSeeking=false;
         return false;
@@ -408,10 +569,12 @@ global.wdSeekTick=function(k,c,mode){
     if(k.skipMode || mode!="WAIT")return false;
     global.wdSeeking=false;
     if(!global.wdCrossMovie || wdModal(k))return false;
+    wdObserved(32,"resume");
     k.skipToStop(true);
     global.wdSeeking=false;
     return true;
 };
+// Only an active, temporary _allskip override needs its actual receiver for restoration.
 global.wdJumpOwner=void;
 global.wdJumpCaps=0;
 global.wdEndJump=function(){
@@ -428,7 +591,7 @@ global.wdJumpTick=function(k){
 };
 global.wdNativeStop=function(jump,b,c,scene){
     var k=global.kag;
-    if(jump && k===this.owner && !k.selectShowing && !k.skipMode && !k.autoMode &&
+    if(jump && k===this && !k.selectShowing && !k.skipMode && !k.autoMode &&
        (global.wdJumpCaps & (scene?2:1))){
         // Only intercept a genuine user menu request. The room reissues this
         // exact operation from wdAdvance after saving, inside wdInPoll.
@@ -452,15 +615,24 @@ global.wdNativeStop=function(jump,b,c,scene){
         // Only the active stop operation may pass unread text. Never use
         // the persisted preference setter or modify read-label history.
         if(typeof k._allskip=="Integer" && !k._allskip){
+            if(typeof global.wdJumpOwner=="Object" && !(global.wdJumpOwner===k))wdEndJump();
             global.wdJumpOwner=k;
-            k._allskip=true;
+            try{k._allskip=true;}catch(e){global.wdSeeking=false;wdEndJump();throw e;}
         }
     }
+    var result;
+    global.wdCallbackDepth++;
     try{
-        var result=this.saved(...);
-        wdJumpTick(k);
-        return result;
-    }catch(e){global.wdSeeking=false;wdEndJump();throw e;}
+        result=this.__wd_saved_skipToStop(...);
+        wdJumpTick(global.kag);
+    }catch(e){
+        global.wdCallbackDepth--;
+        global.wdSeeking=false;
+        wdEndJump();
+        throw e;
+    }
+    global.wdCallbackDepth--;
+    return result;
 };
 global.wdBindStop=function(k){
     global.wdJumpCaps=0;
@@ -469,8 +641,11 @@ global.wdBindStop=function(k){
         if(typeof k.goNextMenuItem=="Object")global.wdJumpCaps|=1;
         if(typeof k.goNextScnMenuItem=="Object")global.wdJumpCaps|=2;
         if(!global.wdJumpCaps)return;
-        var ctx=%["saved"=>(k.skipToStop incontextof k),"owner"=>k];
-        k.skipToStop=global.wdNativeStop incontextof ctx;
+        var hook=(global.wdNativeStop incontextof k);
+        if(k.skipToStop===hook)return;
+        // Bind both slots to k for TJS self-reference compensation. No back-pointing context.
+        k.__wd_saved_skipToStop=(k.skipToStop incontextof k);
+        k.skipToStop=hook;
     }catch(e){global.wdJumpCaps=0;}
 };
 // A cold KAG bookmark can skip the normal end-of-loading notification.
@@ -531,51 +706,99 @@ global.wdButtons=function(k){
 // Other script calls keep their original parameters and receiver.
 global.wdQuickSequence=0;
 global.wdQuickCommand=0;
-global.wdMenuOwner=void;
-global.wdQuickHook=function(){
+global.wdMenuOwner=0;
+global.wdQuickHook=function(action){
     try{
         var k=global.kag;
-        if(global.wdMenuOwner===k && !k.selectShowing && !global.wdInPoll && !wdModal(k)){
+        if(wdIsOwner(k,global.wdMenuOwner) && !k.selectShowing && !global.wdInPoll && !wdModal(k)){
             var cmd=[];
             cmd.load("file://./wd-user.txt");
             if(cmd.count && int(cmd[0])>0){
                 global.wdQuickSequence=int(cmd[0]);
-                global.wdQuickCommand=this.action;
+                global.wdQuickCommand=action;
                 global.wdStoryLast="";
                 return true;
             }
         }
     }catch(e){}
-    return this.saved(...);
+    return false;
 };
-global.wdBindShortcut=function(o,name,action){
+// Forward ... in each entry point, not in the shared interception test.
+global.wdHookSkipToNextStopByKey=function(){
+    if(global.wdQuickHook(1))return true;
+    return this.__wd_saved_skipToNextStopByKey(...);
+};
+global.wdHookOnSkipToNextStopMenuItemClick=function(){
+    if(global.wdQuickHook(1))return true;
+    return this.__wd_saved_onSkipToNextStopMenuItemClick(...);
+};
+global.wdHookSwitchAutoModeByKey=function(){
+    if(global.wdQuickHook(3))return true;
+    return this.__wd_saved_switchAutoModeByKey(...);
+};
+global.wdHookOnAutoModeMenuItemClick=function(){
+    if(global.wdQuickHook(3))return true;
+    return this.__wd_saved_onAutoModeMenuItemClick(...);
+};
+global.wdHookSkipmodeAction=function(){
+    if(global.wdQuickHook(1))return true;
+    return this.__wd_saved_skipmodeAction(...);
+};
+global.wdHookAutomodeAction=function(){
+    if(global.wdQuickHook(3))return true;
+    return this.__wd_saved_automodeAction(...);
+};
+global.wdBindShortcut=function(o,name,hook){
+    var slot="__wd_saved_"+name;
     try{
         if(typeof o[name]!="Object")return false;
         var fn=o[name];
         if(!(fn instanceof "Function"))return false;
-        // A global plugin function may already be bound to its action object.
-        var ctx=%["saved"=>(o===global ? fn : (fn incontextof o)),"action"=>action];
-        o[name]=global.wdQuickHook incontextof ctx;
+        var bound=(hook incontextof o);
+        if(fn===bound)return true;
+        // Bind both slots to o for TJS self-reference compensation. No back-pointing context.
+        // Global plugin originals must retain their own action receiver.
+        o[slot]=(o===global ? fn : (fn incontextof o));
+        try{o[name]=bound;}catch(e){o[slot]=void;throw e;}
         return true;
     }catch(e){return false;}
 };
 global.wdBoundSkip=false;
 global.wdBoundAuto=false;
+// Drop a plugin receiver if the plugin removes or replaces its global action.
+// A later WAIT can register the new action through the normal late-bind path.
+global.wdReleaseOldActions=function(){
+    if(global.wdBoundSkip && (typeof global.skipmodeAction!="Object" ||
+       !(global.skipmodeAction===(global.wdHookSkipmodeAction incontextof global)))){
+        global.__wd_saved_skipmodeAction=void;
+        global.wdBoundSkip=false;
+    }
+    if(global.wdBoundAuto && (typeof global.automodeAction!="Object" ||
+       !(global.automodeAction===(global.wdHookAutomodeAction incontextof global)))){
+        global.__wd_saved_automodeAction=void;
+        global.wdBoundAuto=false;
+    }
+};
 global.wdCanSkip=false;
 global.wdCanAuto=false;
-global.wdRegisterShortcuts=function(k){
-    if(!(global.wdMenuOwner===k)){
-        global.wdMenuOwner=k;
+global.wdRegisterShortcuts=function(k,deferControls){
+    if(!wdIsOwner(k,global.wdMenuOwner)){
+        global.wdMenuOwner=wdOwnerKey(k);
         wdBindStop(k);
-        global.wdCanSkip=wdBindShortcut(k,"skipToNextStopByKey",1);
-        if(wdBindShortcut(k,"onSkipToNextStopMenuItemClick",1))global.wdCanSkip=true;
-        global.wdCanAuto=wdBindShortcut(k,"switchAutoModeByKey",3);
-        if(wdBindShortcut(k,"onAutoModeMenuItemClick",3))global.wdCanAuto=true;
+        global.wdCanSkip=wdBindShortcut(k,"skipToNextStopByKey",global.wdHookSkipToNextStopByKey);
+        if(wdBindShortcut(k,"onSkipToNextStopMenuItemClick",global.wdHookOnSkipToNextStopMenuItemClick))global.wdCanSkip=true;
+        global.wdCanAuto=wdBindShortcut(k,"switchAutoModeByKey",global.wdHookSwitchAutoModeByKey);
+        if(wdBindShortcut(k,"onAutoModeMenuItemClick",global.wdHookOnAutoModeMenuItemClick))global.wdCanAuto=true;
     }
     // Plugins can define these actions after the first dialogue.
-    if(!global.wdBoundSkip)global.wdBoundSkip=wdBindShortcut(global,"skipmodeAction",1);
-    if(!global.wdBoundAuto)global.wdBoundAuto=wdBindShortcut(global,"automodeAction",3);
+    if(!global.wdBoundSkip)global.wdBoundSkip=wdBindShortcut(global,"skipmodeAction",global.wdHookSkipmodeAction);
+    if(!global.wdBoundAuto)global.wdBoundAuto=wdBindShortcut(global,"automodeAction",global.wdHookAutomodeAction);
     if(global.wdPages || k.skipMode || k.autoMode || wdModal(k))return;
+    if(!deferControls)wdEnableControls(k);
+    return true;
+};
+global.wdEnableControls=function(k){
+    wdObserved(1,"controls");
     // Enable only the controls with a shared replacement at a normal wait.
     // Preserve read history, skip preferences and script-defined modal locks.
     if(global.wdBoundSkip){
@@ -598,19 +821,21 @@ global.wdRegisterShortcuts=function(k){
 // coordinates. Never invent a click, modify the cursor or start a game timer.
 global.wdHoverSerial=0;
 global.wdHoverPoll=0;
-global.wdHoverTick=function(k,mode){
+global.wdHoverTick=function(k,mode,settling){
     if(++global.wdHoverPoll<3)return;
     global.wdHoverPoll=0;
     var request=[];
     request.load("file://./wd-hover.txt");
     if(!request.count || int(request[0])<=global.wdHoverSerial)return;
     global.wdHoverSerial=int(request[0]);
+    if(settling && mode=="WAIT")return;
     if(mode!="WAIT" && mode!="STOP" && mode!="PAUSE")return;
     if(global.wdFast || k.selectShowing || k.skipMode || k.autoMode || wdModal(k))return;
     if(typeof k.onMouseMove!="Object" || !(k.onMouseMove instanceof "Function"))return;
     if(typeof k.primaryCursorX!="Integer" || typeof k.primaryCursorY!="Integer")return;
     var x=k.primaryCursorX,y=k.primaryCursorY;
     if(x<0 || y<0 || x>=k.primaryLayer.width || y>=k.primaryLayer.height)return;
+    wdObserved(2,"hovered");
     k.onMouseMove(x,y,0);
 };
 // A script can stop native choice seeking for an informational panel.
@@ -632,10 +857,14 @@ global.wdPauseTag=function(k,tag){
     return tag;
 };
 global.wdStoryOnce = function() {
+    var stage="conductorError";
     try {
         var k=global.kag, c=k.mainConductor;
-        if (c.curStorage=="") return;
-        var mode="RUN", dialogue="", choices=[], chart="";
+        if (c.curStorage=="") {
+            if(global.wdAfterRun)wdObserved(1024,"empty");
+            return;
+        }
+        var mode="RUN", dialogue="", choices=[], chart="", refresh=false;
         try { chart=wdStoryField(global.f.currentChartPos); } catch(e) {}
         if (!k.selectShowing) global.wdStoryActive=0;
         // Do not mistake the initial title screen for a settings overlay.
@@ -645,6 +874,8 @@ global.wdStoryOnce = function() {
         } else if (global.wdEnteredStory && typeof k.transShowing=="Integer" && k.transShowing) {
             mode="RUN";
         } else if (k.selectShowing) {
+            stage="selectError";
+            if(global.wdAfterRun)wdObserved(2048,"selecting");
             var layer=k.selectLayer, buttons=layer.selects;
             mode="BLOCK";
             if (layer.visible && layer.enabled && buttons.count>0 && buttons.count<=16) {
@@ -669,6 +900,7 @@ global.wdStoryOnce = function() {
                             var index=int(cmd[1]);
                             if (index>=0 && index<buttons.count) {
                                 global.wdStoryApplied=global.wdStoryBranch;
+                                wdObserved(128,"voted");
                                 layer.onButtonClick(buttons[index]);
                                 return;
                             }
@@ -686,28 +918,45 @@ global.wdStoryOnce = function() {
         else if (c.status==0 && !k.skipMode && !k.autoMode) mode="PAUSE";
         else if (!k.skipMode && (c.lastTagName=="sysvoice" || c.lastTagName=="wbl")) mode="INTRO";
         else if (c.lastTagName=="ch" && !k.skipMode) mode="TEXT";
+        stage="controlError";
         wdJumpTick(k);
         if(mode=="WAIT"){
             try{wdFinishColdMenu(k);}catch(e){}
             if(global.wdMenuWarming>0)mode="RUN";
-            else try{wdRegisterShortcuts(k);}catch(e){}
+            else try{refresh=wdRegisterShortcuts(k,true);}catch(e){}
         }
         try{if(wdSeekTick(k,c,mode))return;}catch(e){global.wdSeeking=false;}
+        if(mode=="WAIT" || mode=="CHOICE" || mode=="STOP" || mode=="MENU")
+            try{wdReleaseMovies(c);}catch(e){}
         if (wdRoomTick(k,mode)) return;
         if (wdProbeTick(k,c,mode,dialogue,chart)) return;
         try { if(wdOpeningTick(k,c,mode))return; } catch(e) { global.wdOpening=false; }
-        if (wdAdvance(k,c,mode,dialogue,chart)) {
-            // A synchronous callback may already have replaced the scene.
-            // Never dereference the previous conductor after that handoff.
-            if(!(global.kag===k) || !(k.mainConductor===c)){
-                wdResetBatch();
-                return;
-            }
-            mode="RUN";
+        var advance=wdAdvance(k,c,mode,dialogue,chart);
+        if(advance==-1 || advance==-2 || advance==-3){
+            global.wdStoryLast="";
+            return advance;
         }
+        if(advance==2){
+            // The same conductor can now describe a different page. Keep the
+            // serial and receipt for the next complete poll, including CHOICE.
+            global.wdStoryLast="";
+            if(global.wdFast || global.wdPages || global.wdHold)try{
+                if(!(global.kag===k) || !(k.mainConductor===c))wdResetBatch();
+            }catch(e){wdResetBatch();}
+            return;
+        }
+        if(advance==1)mode="RUN";
         wdPointerTick(k,mode);
+        var settling=wdSettling(k,c,mode,dialogue,chart);
+        if(settling && mode=="WAIT")wdObserved(256,"held");
+        // Work on the live toolbar only after bookmark, jump and page
+        // commands have declined this poll. A mouse-up can still be settling.
+        if(refresh && !settling && mode=="WAIT" && !global.wdSeeking && !global.wdPages &&
+           !(global.wdPointerPhase==1 && (global.wdPointerAge>0 ||
+             global.wdPointerHandled==global.wdPointerId)))try{wdEnableControls(k);}catch(e){}
         var tag=mode=="MENU"?wdMenuTag(k):wdStoryField(c.lastTagName);
         if(mode=="PAUSE")tag=wdPauseTag(k,tag);
+        stage="writeError";
         var data=[wdStoryField(c.curStorage),wdStoryField(c.curLabel),c.curLine,c.curPos,
                   c.callStackDepth,mode,tag,int(k.autoMode),int(k.skipMode),dialogue,chart,global.wdStoryBranch,
                   int(typeof k.onPrimaryClickByKey=="Object"),global.wdControlSerial,
@@ -717,22 +966,104 @@ global.wdStoryOnce = function() {
         var key=data.join("\t");
         // Repeat a static state locally every ~2s. A Java render tick
         // alone cannot tell whether the KAG timer is still alive.
-        if (key!=global.wdStoryLast || ++global.wdStoryIdle>=32) {
+        // Confirm a restored page from another live sample, not a cached
+        // Java tick. Limit the shorter heartbeat to two unchanged samples.
+        var echo=global.wdRestoreEcho>0 && (mode=="WAIT" || mode=="CHOICE");
+        if (key!=global.wdStoryLast || ++global.wdStoryIdle>=(echo?5:32)) {
+            if(echo && key==global.wdStoryLast)global.wdRestoreEcho--;
             global.wdStoryIdle=0;
             data.save("file://./wd-story.txt");
             global.wdStoryLast=key;
+            if(global.wdAfterRun){
+                wdObserved(4096,"reposted");
+                global.wdAfterRun=0;
+            }else if(mode=="RUN" && global.wdWatchKind=="jump" &&
+                     global.wdWatchId==global.wdJumpReceipt && !(global.wdWatchMask & 4096)){
+                global.wdAfterRun=1;
+            }
         }
-        try{wdHoverTick(k,mode);}catch(e){}
+        try{wdHoverTick(k,mode,settling);}catch(e){}
     } catch(e) {
         // kag and its layers are created/destroyed by the game script.
+        if(global.wdAfterRun)wdObserved(8192,stage);
     }
+};
+// Run the validated jump in this same timer dispatch. Do not queue it
+// for a later page. Only a scalar command survives wdStoryOnce().
+global.wdDispatchJump=function(command){
+    var action=global.wdControlSerial, k=global.kag;
+    if(!wdIsOwner(k,global.wdMenuOwner) || !k.clickWaiting || k.selectShowing ||
+       k.skipMode || k.autoMode || wdModal(k) || !(global.wdJumpCaps & -command))return;
+    wdMark("jump",action,"call");
+    try{
+        if(command==-2)k.skipToStop(true,,,true);
+        else k.skipToStop(true);
+        global.wdJumpReceipt=action;
+        wdMark("jump",action,"return");
+    }catch(e){wdMark("jump",action,"threw");}
 };
 global.wdInPoll=false;
 global.wdStoryPoll = new Timer(function(){
-    if(global.wdInPoll)return;
+    if(global.wdInPoll || global.wdCallbackDepth>0)return;
     global.wdInPoll=true;
-    try{wdStoryOnce();}catch(e){}
+    if(global.wdAfterRun){
+        wdObserved(512,"repoll");
+        global.wdAfterRun++;
+        if(global.wdAfterRun==9)wdObserved(16384,"poll8");
+        if(global.wdAfterRun==33)wdObserved(32768,"poll32");
+    }
+    // Distinguish time before the next adapter turn from sampling itself.
+    if(global.wdNextPollId>0){
+        wdMark(global.wdNextPollKind,global.wdNextPollId,"poll");
+        // Leave the first timer turn after a live scene call free of
+        // game-object accesses. Do not synthesize a state or a receipt.
+        if(global.wdNextPollKind=="jump" && global.wdNextPollId==global.wdLiveScene){
+            global.wdSampleAfterTurn=global.wdNextPollId;
+            global.wdNextPollId=0;
+            global.wdInPoll=false;
+            return;
+        }
+        global.wdNextPollId=0;
+    }
+    if(global.wdSampleAfterTurn){
+        if(global.wdWatchKind=="jump" && global.wdWatchId==global.wdSampleAfterTurn)
+            wdObserved(131072,"resumePoll");
+        global.wdSampleAfterTurn=0;
+    }
+    var command=0;
+    try{command=wdStoryOnce();}catch(e){}
+    try{wdReleaseOldActions();}catch(e){}
+    if(command==-3){
+        // Preserve the extra timer turn and page checks in both modes.
+        if(global.wdKeepCache){
+            wdMark("jump",global.wdCompactSerial,"noCompact");
+            global.wdInPoll=false;
+            return;
+        }
+        try{
+            System.doCompact();
+            wdMark("jump",global.wdCompactSerial,"compact");
+        }catch(e){wdMark("jump",global.wdCompactSerial,"compactError");}
+        global.wdInPoll=false;
+        return;
+    }
+    if(command==-1 || command==-2){
+        // wdNativeStop handles ownership and restores the temporary skip
+        // flag. Do not inspect plugin receivers again after this dispatch.
+        try{wdDispatchJump(command);}catch(e){}
+        global.wdInPoll=false;
+        return;
+    }
+    // Even an empty conductor or an early return may follow a KAG handoff.
+    if(typeof global.wdJumpOwner=="Object")try{
+        if(!(global.wdJumpOwner===global.kag))wdEndJump();
+    }catch(e){wdEndJump();}
+    if(global.wdAfterRun==1)wdObserved(65536,"released");
     global.wdInPoll=false;
 }, "");
+// The Web timer queues missed intervals together after a slow frame.
+// Each dispatch should sample the live page only once. Otherwise one
+// frame can satisfy several pointer-settle polls or page holds at once.
+global.wdStoryPoll.capacity=1;
 global.wdStoryPoll.interval=60;
 global.wdStoryPoll.enabled=true;

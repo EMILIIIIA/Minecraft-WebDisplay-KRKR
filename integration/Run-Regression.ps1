@@ -9,12 +9,13 @@ param(
     [string]$WebDisplaysJar,
     [switch]$Preinstalled,
     [switch]$Trio,
+    [switch]$Interactive,
     [string]$EngineFile,
     [switch]$Offline
 )
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
-if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.2.jar' }
+if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.3.jar' }
 $base=Join-Path $PSScriptRoot "run\dedicated\$Round"
 $signals=Join-Path $base 'signals'
 $test=Join-Path $base $Role
@@ -24,6 +25,7 @@ $library=Join-Path $run 'config\webdisplay-krkr'
 $java=Join-Path $test 'src\main\java\krkrcraft\test'
 $meta=Join-Path $test 'src\main\resources\META-INF'
 $server=$Role -eq 'server'
+$backgroundPeer=$Trio -and !$server -and !$Interactive
 if($Role -eq 'third' -and !$Trio){ throw 'Third client requires -Trio' }
 $players=if($Trio){3}else{2}
 if($Phase -gt 1 -and !(Test-Path -LiteralPath "$signals\halt-$($Phase-1)")){throw 'Previous phase has not stopped yet'}
@@ -42,6 +44,7 @@ enable-query=false
 enable-rcon=false
 level-name=dedicated-test
 level-type=minecraft\:flat
+generator-settings={"biome":"minecraft:plains","layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}]}
 generate-structures=false
 gamemode=creative
 difficulty=peaceful
@@ -73,6 +76,23 @@ if ($server) {
     $task='runServer'
 }else{
     Copy-Item -LiteralPath "$PSScriptRoot\regression\Peer.java" -Destination $java
+    # Only the client fixture loads these mixins. Never change the user's game options.
+    $resources=Split-Path -Parent $meta
+    if ($Phase -gt 1 -and $backgroundPeer -ne (Test-Path -LiteralPath "$resources\wdtest.background.json")) {
+        throw 'Keep the same window mode in every phase of this test round.'
+    }
+    if ($backgroundPeer) {
+        $mix = Join-Path $java 'background'
+        [IO.Directory]::CreateDirectory($mix)|Out-Null
+        Copy-Item -LiteralPath "$PSScriptRoot\regression\NoPointerMixin.java","$PSScriptRoot\regression\BackgroundWindowMixin.java" -Destination $mix
+        Copy-Item -LiteralPath "$PSScriptRoot\regression\wdtest.background.json" -Destination $resources
+        [IO.File]::AppendAllText("$meta\neoforge.mods.toml",([Environment]::NewLine+'[[mixins]]'+[Environment]::NewLine+'config="wdtest.background.json"'+[Environment]::NewLine))
+        if ($Phase -eq 1) {
+            [IO.File]::WriteAllLines("$run\config\fml.toml",@('earlyWindowControl = false','versionCheck = false'))
+        }
+    } elseif (Test-Path -LiteralPath "$resources\wdtest.background.json") {
+        throw 'Use a new round name to switch from hidden to interactive windows.'
+    }
     if ($EngineFile) {
         [IO.Directory]::CreateDirectory("$library\.runtime")|Out-Null
         Copy-Item -LiteralPath $EngineFile -Destination "$library\.runtime\index.wasm"

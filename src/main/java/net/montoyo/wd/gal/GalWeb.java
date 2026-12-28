@@ -13,7 +13,7 @@ import java.util.function.Consumer;
 /** Chromium needs an isolated, trustworthy origin for WASM JSPI and OPFS. */
 final class GalWeb implements AutoCloseable {
     private static final Map<String,GalWeb> views=new ConcurrentHashMap<>();
-    private static final Set<String> assets=Set.of("index.html","index.wasm","index.js","index.worker.js","assets.zip","jszip.min.js","vlfs.js","story-sync.js","StorySync.tjs");
+    private static final Set<String> assets=Set.of("index.html","index.wasm","index.js","assets.zip","jszip.min.js","vlfs.js","story-sync.js","StorySync.tjs");
     private static HttpServer server;
     private static ExecutorService workers;
     private static String authority;
@@ -21,6 +21,27 @@ final class GalWeb implements AutoCloseable {
     private final GalLibrary.Game game;
     private final Path engine;
     private final Consumer<String> state;
+    private final SampleOrder samples=new SampleOrder();
+    // Aborting a browser request cannot undo a state already queued on
+    // the Minecraft thread. Order and enqueue under the same per-view lock.
+    static final class SampleOrder {
+        private long accepted;
+        synchronized void publish(String revision,String body,Consumer<String> target){
+            if(revision!=null){
+                long sequence;
+                try{sequence=Long.parseLong(revision);}
+                catch(NumberFormatException invalid){return;}
+                if(sequence<=accepted)return;
+                target.accept(body);
+                accepted=sequence;
+            }else if(body.startsWith("WDTRACE:")||body.startsWith("WDPULSE:")||
+                    body.equals("TRAP")||body.startsWith("TRAP:")){
+                target.accept(body);
+            }
+        }
+    }
+    final java.util.concurrent.atomic.LongAdder reads=new java.util.concurrent.atomic.LongAdder();
+    final java.util.concurrent.atomic.LongAdder bytesSent=new java.util.concurrent.atomic.LongAdder();
     private final UUID namespace;
     private final java.util.function.BiConsumer<Integer,byte[]> checkpoint;
     private volatile Download download;
@@ -95,7 +116,8 @@ final class GalWeb implements AutoCloseable {
             }
             if(file.equals("state")&&method.equals("POST")&&("http://"+authority).equals(req.getFirst("Origin"))){
                 byte[] data=exchange.getRequestBody().readNBytes(8289);
-                if(data.length>0&&data.length<=8288)view.state.accept(new String(data,StandardCharsets.UTF_8));
+                if(data.length>0&&data.length<=8288)view.samples.publish(req.getFirst("X-WD-Revision"),
+                        new String(data,StandardCharsets.UTF_8),view.state);
                 exchange.sendResponseHeaders(204,-1);return;
             }
             if(!method.equals("GET")&&!method.equals("HEAD")){exchange.sendResponseHeaders(405,-1);return;}
@@ -144,6 +166,7 @@ final class GalWeb implements AutoCloseable {
         boolean head=ex.getRequestMethod().equals("HEAD");
         ex.sendResponseHeaders(range==null?200:206,head?-1:left);
         if(head)return;
+        reads.increment();
         try(var in=Files.newInputStream(game.path(),LinkOption.NOFOLLOW_LINKS)){
             in.skipNBytes(start);
             byte[] buf=new byte[64*1024];
@@ -151,6 +174,7 @@ final class GalWeb implements AutoCloseable {
                 int n=in.read(buf,0,(int)Math.min(left,buf.length));
                 if(n<0)break;
                 ex.getResponseBody().write(buf,0,n);left-=n;
+                bytesSent.add(n);
             }
         }
     }

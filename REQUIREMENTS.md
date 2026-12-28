@@ -1,6 +1,10 @@
 # WebDisplay-KRKR 需求与验证记录
 
-更新于 2026-12-27。目标为 Minecraft Java 1.21.1 和 NeoForge 21.1.268。直接维护 WebDisplays 的分支 **WebDisplay-KRKR**，沿用模组 ID `webdisplays`、原有物品和屏幕存档。停止规划独立的 KrkrCraft 模组。开发目录、旧网页原型、MCEF 分支和历史测试的 KrkrCraft 名称保留，避免影响现有路径与存档。
+更新于 2026-12-28。目标为 Minecraft Java 1.21.1 和 NeoForge 21.1.268。直接维护 WebDisplays 的分支 **WebDisplay-KRKR**，沿用模组 ID `webdisplays`、原有物品和屏幕存档。停止规划独立的 KrkrCraft 模组。开发目录、旧网页原型、MCEF 分支和历史测试的 KrkrCraft 名称保留，避免影响现有路径与存档。
+
+## 2.6.3 · 内置引擎、跳转与书签
+
+使用与网页脚本配套的引擎，缓存未命中时从模组 JAR 解包并校验。下文关于联网下载 KRKR 引擎和切换下载源的要求仅适用于历史版本。新增无缩略图书签读写、恢复后状态采样和多人跳转检查，见[发布说明](RELEASE-2.6.3.md)。
 
 ## 2.6.2 · 近距离屏幕可见性
 

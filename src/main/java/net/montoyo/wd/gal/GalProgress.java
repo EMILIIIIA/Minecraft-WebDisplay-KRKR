@@ -5,16 +5,14 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundBossEventPacket;
 import net.minecraft.world.BossEvent;
 
-import java.util.Locale;
 import java.util.UUID;
 
-/** Local overlay only. No download location, speed or file-system data is sent to the server. */
+/** Local overlay only. No engine location or file-system data is sent to the server. */
 final class GalProgress extends BossEvent {
     private int remaining;
     private static final GalProgress engine=new GalProgress();
     private static GalRuntime.Task watched,reported;
     private static GalRuntime.Progress shown;
-    private static int delay;
     private static boolean observed;
 
     GalProgress(){
@@ -49,7 +47,7 @@ final class GalProgress extends BossEvent {
     static void watch(GalRuntime.Task task){
         observed=true;
         if(task!=watched){
-            watched=task;shown=null;delay=0;
+            watched=task;shown=null;
         }
     }
     static boolean reportFailure(GalRuntime.Task task){
@@ -68,30 +66,14 @@ final class GalProgress extends BossEvent {
         observed=false;
         GalRuntime.Progress p=watched.progress;
         if(p==null)return; // verified cache hit
-        if(p.attempt()>1&&(shown==null||shown.attempt()!=p.attempt())&&p.phase()==GalRuntime.Phase.DOWNLOAD){
-            engine.show("KRKR 引擎 · 切换到"+p.source().label+" "+p.attempt()+"/"+GalRuntime.ATTEMPTS,BossBarColor.YELLOW,0,800);
-            shown=p;delay=8;return;
-        }
-        if(shown!=null&&shown.phase()==p.phase()&&shown.attempt()==p.attempt()){
-            if(shown==p&&p.phase()!=GalRuntime.Phase.DOWNLOAD)return;
-            if(--delay>0)return;
-        }
-        delay=4;shown=p;
+        if(p==shown)return;
+        shown=p;
         float ratio=(float)p.bytes()/GalRuntime.SIZE;
-        String source=p.source().label;
-        String attempt=p.attempt()>1?" "+p.attempt()+"/"+GalRuntime.ATTEMPTS:"";
         switch(p.phase()){
-            case CONNECT -> engine.show("KRKR 引擎 · "+(p.attempt()>1?"切换到":"连接")+source+attempt,
-                    p.attempt()>1?BossBarColor.YELLOW:BossBarColor.BLUE,0,800);
-            case DOWNLOAD -> {
-                double seconds=Math.max(0.1,(System.nanoTime()-p.started())/1e9);
-                engine.show(String.format(Locale.ROOT,"KRKR 下载 · %s%s  %d%%  %.1f/%.1f MiB  %.1f MiB/s",
-                        source,attempt,Math.min(99,(int)(100*ratio)),p.bytes()/1048576d,GalRuntime.SIZE/1048576d,
-                        p.bytes()/1048576d/seconds),BossBarColor.BLUE,ratio,800);
-            }
+            case INSTALL -> engine.show("KRKR 引擎 · 正在解包 "+(int)(ratio*100)+"%",BossBarColor.BLUE,ratio,800);
             case VERIFY -> engine.show("KRKR 引擎 · 正在校验 SHA-256",BossBarColor.PURPLE,1,800);
             case DONE -> engine.show("KRKR 引擎 · 校验通过，安装完成",BossBarColor.GREEN,1,35);
-            case FAILED -> engine.show("KRKR 引擎下载失败 · 请查看聊天栏",BossBarColor.RED,ratio,100);
+            case FAILED -> engine.show("KRKR 引擎安装失败 · 请查看聊天栏",BossBarColor.RED,ratio,100);
         }
     }
 }

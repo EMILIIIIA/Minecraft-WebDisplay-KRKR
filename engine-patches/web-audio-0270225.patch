@@ -1,0 +1,366 @@
+diff --git a/cpp/core/environ/Application.cpp b/cpp/core/environ/Application.cpp
+index 5ef2bde..6049e9d 100644
+--- a/cpp/core/environ/Application.cpp
++++ b/cpp/core/environ/Application.cpp
+@@ -552,6 +552,7 @@ void tTVPApplication::Run() {
+ // 平台边界（Web）：每帧帧首在主线程同步执行 timer 到期扫描,
+ // 详见 cpp/core/utils/win32/TimerImpl.cpp 的 tTVPTimerThread::FrameScan 注释
+ void TVPTimerThreadFrameScan();
++void TVPWaveSoundBufferFrameScan();
+ #endif
+
+ void tTVPApplication::ProcessMessages() {
+@@ -566,6 +567,10 @@ void tTVPApplication::ProcessMessages() {
+     for(std::tuple<void *, int, tMsg> &it : lstUserMsg) {
+         std::get<2>(it)();
+     }
++#ifdef __EMSCRIPTEN__
++    // Service Web OpenAL on its owning thread, outside script dispatch.
++    TVPWaveSoundBufferFrameScan();
++#endif
+     TVPTimer::ProgressAllTimer();
+ #ifdef __EMSCRIPTEN__
+     // 放在 ProcessMessages 末尾（即 Run() 中 TVPDeliverAllEvents 之前）:
+diff --git a/cpp/core/sound/win32/WaveImpl.cpp b/cpp/core/sound/win32/WaveImpl.cpp
+index e967c38..6b7d6f0 100644
+--- a/cpp/core/sound/win32/WaveImpl.cpp
++++ b/cpp/core/sound/win32/WaveImpl.cpp
+@@ -18,6 +18,7 @@
+ #include <math.h>
+ #include <algorithm>
+ #ifdef __EMSCRIPTEN__
++#include <atomic>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <limits>
+@@ -1557,6 +1558,9 @@ tTJSCriticalSection TVPWaveSoundBufferVectorCS;
+    used in this algorithm is similar to Timer claass implementation.
+ */
+ class tTVPWaveSoundBufferThread : public tTVPThread {
++#ifdef __EMSCRIPTEN__
++    friend void TVPWaveSoundBufferFrameScan();
++#endif
+     tTVPThreadEvent Event;
+
+     // HWND UtilWindow; // utility window to notify the pending events
+@@ -1599,23 +1603,31 @@ void TVPUnlockSoundMixer() {
+
+ //---------------------------------------------------------------------------
+ tTVPWaveSoundBufferThread::tTVPWaveSoundBufferThread() :
++#ifdef __EMSCRIPTEN__
++    tTVPThread(OwnedWorker{}),
++#else
+     tTVPThread(true),
++#endif
+     EventQueue(this, &tTVPWaveSoundBufferThread::UtilWndProc) {
+     EventQueue.Allocate();
+     PendingLabelEventExists = false;
+     NextLabelEventTick = 0;
+     LastFilledTick = 0;
+     WndProcToBeCalled = false;
++#ifndef __EMSCRIPTEN__
+     SetPriority(ttpHighest);
+     Resume();
++#endif
+ }
+
+ //---------------------------------------------------------------------------
+ tTVPWaveSoundBufferThread::~tTVPWaveSoundBufferThread() {
++#ifndef __EMSCRIPTEN__
+     SetPriority(ttpNormal);
+     Resume();
+     Event.Set();
+     WaitFor();
++#endif
+     EventQueue.Deallocate();
+     Terminate();
+ }
+@@ -1678,6 +1690,17 @@ void tTVPWaveSoundBufferThread::ReschedulePendingLabelEvent(tjs_int tick) {
+ //---------------------------------------------------------------------------
+ #define TVP_WSB_THREAD_SLEEP_TIME 60
+
++#ifdef __EMSCRIPTEN__
++// Web OpenAL calls from pthreads are synchronous proxies to the browser
++// thread. Do not hold the mixer or buffer locks in a worker waiting for
++// that thread while Play() on the same thread may need those locks.
++// Only device servicing moves here. PCM decoding stays on the workers.
++void TVPWaveSoundBufferFrameScan() {
++    if(TVPWaveSoundBufferThread)
++        TVPWaveSoundBufferThread->Execute();
++}
++#endif
++
+ void tTVPWaveSoundBufferThread::Execute() {
+     while(!GetTerminated()) {
+         // thread loop for playing thread
+@@ -1728,6 +1751,10 @@ void tTVPWaveSoundBufferThread::Execute() {
+             }
+         } // end-of-thread-protected
+
++#ifdef __EMSCRIPTEN__
++        // One non-sleeping pass per frame. LastFilledTick still gates refills.
++        break;
++#else
+         DWORD time2;
+         time2 = TVPGetRoughTickCount32();
+         time = time2 - time;
+@@ -1746,14 +1773,21 @@ void tTVPWaveSoundBufferThread::Execute() {
+         } else {
+             Event.WaitFor(1);
+         }
++#endif
+     }
+ }
+
+ //---------------------------------------------------------------------------
+ void tTVPWaveSoundBufferThread::Start() {
+     TVPPrimaryBufferPlayingByProgram = true;
++#ifdef __EMSCRIPTEN__
++    // Prime the primary state before the first asynchronous prefill.
++    if(!TVPPrimarySoundBufferPlaying)
++        Execute();
++#else
+     Event.Set();
+     Resume();
++#endif
+ }
+
+ //---------------------------------------------------------------------------
+@@ -1884,7 +1918,11 @@ class tTVPWaveSoundBufferDecodeThread : public tTVPThread {
+     tTJSNI_WaveSoundBuffer *Owner;
+     tTVPThreadEvent Event;
+     tTJSCriticalSection OneLoopCS;
++#ifdef __EMSCRIPTEN__
++    std::atomic<bool> Running{false};
++#else
+     volatile bool Running;
++#endif
+
+ public:
+     tTVPWaveSoundBufferDecodeThread(tTJSNI_WaveSoundBuffer *owner);
+@@ -1902,13 +1940,22 @@ public:
+
+ //---------------------------------------------------------------------------
+ tTVPWaveSoundBufferDecodeThread::tTVPWaveSoundBufferDecodeThread(
+-    tTJSNI_WaveSoundBuffer *owner) : tTVPThread(true) {
++    tTJSNI_WaveSoundBuffer *owner) :
++#ifdef __EMSCRIPTEN__
++    tTVPThread(OwnedWorker{}) {
++#else
++    tTVPThread(true) {
++#endif
+     TVPInitSoundOptions();
+
+     Owner = owner;
+     SetPriority(TVPDecodeThreadHighPriority);
+     Running = false;
++#ifdef __EMSCRIPTEN__
++    StartOwnedWorker();
++#else
+     Resume();
++#endif
+ }
+
+ //---------------------------------------------------------------------------
+@@ -1916,8 +1963,14 @@ tTVPWaveSoundBufferDecodeThread::~tTVPWaveSoundBufferDecodeThread() {
+     SetPriority(TVPDecodeThreadHighPriority);
+     Running = false;
+     Terminate();
++#ifdef __EMSCRIPTEN__
++    // Execute sleeps on Event, independently of the startup condition.
++    // Wake an idle decoder and wait for its owned worker to finish.
++    Event.Set();
++#else
+     Resume();
+     // Event.Set();
++#endif
+     WaitFor();
+ }
+ //---------------------------------------------------------------------------
+@@ -1934,6 +1987,9 @@ void tTVPWaveSoundBufferDecodeThread::Execute() {
+             if(Running) {
+                 volatile tTJSCriticalSectionHolder cs_holder(OneLoopCS);
+ #ifdef __EMSCRIPTEN__
++                // Interrupt may have acquired OneLoopCS since the outer test.
++                if(!Running || GetTerminated())
++                    break;
+                 // Android Execute@0x970154 invokes FillL2Buffer synchronously.
+                 // Web keeps the same one-loop exclusion/lifetime but waits for
+                 // the native audio continuation, never for a JavaScript/VLFS
+@@ -1948,8 +2004,8 @@ void tTVPWaveSoundBufferDecodeThread::Execute() {
+                             std::lock_guard<std::mutex> lock(completionMutex);
+                             filled = value;
+                             completed = true;
++                            completionCondition.notify_one();
+                         }
+-                        completionCondition.notify_one();
+                     });
+                 {
+                     std::unique_lock<std::mutex> lock(completionMutex);
+@@ -2095,6 +2151,12 @@ tjs_error tTJSNI_WaveSoundBuffer::Construct(tjs_int numparams,
+
+ //---------------------------------------------------------------------------
+ void tTJSNI_WaveSoundBuffer::Invalidate() {
++#ifdef __EMSCRIPTEN__
++    // Drain any in-flight decoder fill before the base classes release
++    // the script owner, wave labels and filters used during playback.
++    if(Thread)
++        Thread->Interrupt();
++#endif
+     inherited::Invalidate();
+
+     Clear();
+@@ -2498,10 +2560,9 @@ void tTJSNI_WaveSoundBuffer::Clear() {
+     Thread->Interrupt();
+ #ifdef __EMSCRIPTEN__
+     {
+-        // A queued continuation owns a dispatch reference to this object. The
+-        // generation check prevents it from starting after this point; this CS
+-        // closes the race where it already passed that check and is executing
+-        // Android Decode@0x967D74 against FilterOutput.
++        // Decoder fills have been drained by Interrupt(). A startup fill
++        // holds its own dispatch reference. Wait for it to finish if it
++        // already passed the generation check and is using FilterOutput.
+         tTJSCriticalSectionHolder asyncDecodeHolder(AsyncDecodeCS);
+ #endif
+     if(LoopManager)
+@@ -2620,7 +2681,11 @@ void tTJSNI_WaveSoundBuffer::FillL2BufferAsync(
+     if(!fromdecodethread && Thread->GetRunning())
+         Thread->SetPriority(ttpHighest);
+
+-    iTJSDispatch2 *keepAlive = Owner;
++    // The decoder holds OneLoopCS until the native completion fires.
++    // Interrupt() drains that work and teardown joins the decoder. Only
++    // the main-thread startup path needs a TJS dispatch reference. TJS
++    // reference counts and the Owner field belong to the main thread.
++    iTJSDispatch2 *keepAlive = fromdecodethread ? nullptr : Owner;
+     if(keepAlive)
+         keepAlive->AddRef();
+
+@@ -2691,7 +2756,6 @@ void tTJSNI_WaveSoundBuffer::FillL2BufferAsync(
+         std::unique_ptr<tjs_uint8[]> Data;
+         tTVPWaveSegmentQueue Segments;
+         tFillL2BufferAsyncCallback Completion;
+-        iTJSDispatch2 *KeepAlive = nullptr;
+     };
+
+     auto context = std::make_shared<tFillContext>();
+@@ -2704,7 +2768,6 @@ void tTJSNI_WaveSoundBuffer::FillL2BufferAsync(
+     context->Data.reset(new tjs_uint8[L2AccessUnitBytes]);
+     context->Segments.Clear();
+     context->Completion = std::move(completeDeferred);
+-    context->KeepAlive = keepAlive;
+
+     TVPDispatchWaveContinuation([this, context]() mutable {
+         bool committed = false;
+@@ -2757,8 +2820,8 @@ void tTJSNI_WaveSoundBuffer::FillL2BufferAsync(
+             }
+         }
+
+-        // completeDeferred already owns the dispatch reference and releases it
+-        // on the Cocos thread after the caller's continuation has run.
++        // Complete the decoder wait, or post the startup continuation and
++        // release its dispatch reference on the main thread.
+         context->Completion(committed);
+     });
+ }
+@@ -3288,30 +3351,21 @@ void tTJSNI_WaveSoundBuffer::ContinueStartPlayAsync(
+     FillL2BufferAsync(
+         firstwrite, false,
+         [this, context, remaining, firstwrite](bool filled) {
+-            if(context->Generation != AsyncPlaybackGeneration ||
+-               !AsyncStartPending || AsyncPlayContext != context) {
+-                TVPDispatchWaveSoundMain([this, context] {
+-                    CompleteStartPlayAsync(context, false);
+-                });
+-                return;
+-            }
+-            if(!filled) {
+-                TVPDispatchWaveSoundMain([this, context] {
+-                    if(context->Generation == AsyncPlaybackGeneration &&
+-                       AsyncPlayContext == context)
+-                        BufferPlaying = false;
+-                    CompleteStartPlayAsync(context, false);
+-                });
+-                return;
+-            }
++            // AsyncPlayContext can be replaced by Stop() on the main thread.
++            // Do the identity check there, including for empty fills.
+             TVPDispatchWaveSoundMain(
+-                [this, context, remaining, firstwrite] {
++                [this, context, remaining, firstwrite, filled] {
+                     if(context->Generation != AsyncPlaybackGeneration ||
+                        !AsyncStartPending ||
+                        AsyncPlayContext != context) {
+                         CompleteStartPlayAsync(context, false);
+                         return;
+                     }
++                    if(!filled) {
++                        BufferPlaying = false;
++                        CompleteStartPlayAsync(context, false);
++                        return;
++                    }
+                     try {
+                         FillBuffer(firstwrite, false);
+                         if(remaining > 1)
+diff --git a/cpp/core/utils/win32/ThreadImpl.cpp b/cpp/core/utils/win32/ThreadImpl.cpp
+index 87d082a..82c686f 100644
+--- a/cpp/core/utils/win32/ThreadImpl.cpp
++++ b/cpp/core/utils/win32/ThreadImpl.cpp
+@@ -47,6 +47,16 @@ tTVPThread::tTVPThread(bool suspended) {
+ }
+
+ //---------------------------------------------------------------------------
++#ifdef __EMSCRIPTEN__
++void tTVPThread::StartOwnedWorker() {
++    try {
++        Handle = std::thread([this] { StartProc(this); });
++    } catch(const std::system_error &) {
++        TVPThrowInternalError;
++    }
++}
++#endif
++
+ tTVPThread::~tTVPThread() {
+     // CloseHandle(Handle);
+ }
+diff --git a/cpp/core/utils/win32/ThreadImpl.h b/cpp/core/utils/win32/ThreadImpl.h
+index aa01829..fb56ba1 100644
+--- a/cpp/core/utils/win32/ThreadImpl.h
++++ b/cpp/core/utils/win32/ThreadImpl.h
+@@ -13,6 +13,9 @@
+
+ #include "tjsNative.h"
+ #include "ThreadIntf.h"
++#ifdef __EMSCRIPTEN__
++#include <atomic>
++#endif
+ #include <condition_variable>
+ #include <thread>
+
+@@ -20,7 +23,11 @@
+ // tTVPThread
+ //---------------------------------------------------------------------------
+ class tTVPThread {
++#ifdef __EMSCRIPTEN__
++    std::atomic<bool> Terminated;
++#else
+     bool Terminated;
++#endif
+     std::thread Handle;
+     // DWORD ThreadId;
+     std::mutex _mutex; // for suspend
+@@ -41,6 +48,13 @@ public:
+     void Terminate() { Terminated = true; }
+
+ protected:
++#ifdef __EMSCRIPTEN__
++    // No implicit worker. Web decoders explicitly start and join one.
++    // The Web device pump runs on the main thread and needs none.
++    struct OwnedWorker {};
++    explicit tTVPThread(OwnedWorker) : Terminated(false), Suspended(false) {}
++    void StartOwnedWorker();
++#endif
+     virtual void Execute() = 0;
+
+ public:

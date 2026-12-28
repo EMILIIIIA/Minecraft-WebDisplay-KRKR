@@ -19,10 +19,13 @@ import static net.montoyo.wd.gal.GalPacket.Op.ROOM_PART;
 record RoomBookmark(StoryState state,byte[] body) {
     static final int MAX=1024*1024;
     RoomBookmark {
-        if(state==null||!savable(state)||body.length<24||body.length>MAX)
-            throw new IllegalArgumentException("房间书签大小或状态无效");
+        if(state==null||!savable(state))throw new IllegalArgumentException("当前状态不可保存");
+        if(body.length==0)throw new IllegalArgumentException("播放器未返回有效书签");
+        if(body.length<24||body.length>MAX)throw new IllegalArgumentException("房间书签长度无效");
         int w=(body[0]&255)+((body[1]&255)<<8),h=(body[2]&255)+((body[3]&255)<<8);
-        if(w<=0||h<=0||w>2048||h>2048)
+        // (0,0) is an unwrapped KAG TextStream. Both forms must pass the
+        // same bounded decompression and literal validation below.
+        if((w==0)!=(h==0)||w>2048||h>2048)
             throw new IllegalArgumentException("不支持的书签格式");
         new Literal(text(body)).check();
     }
@@ -58,6 +61,13 @@ record RoomBookmark(StoryState state,byte[] body) {
         }else if(magic!=0xfeff)throw new IllegalArgumentException("不支持的书签格式");
         try{return StandardCharsets.UTF_16LE.newDecoder().decode(in).toString();}
         catch(CharacterCodingException bad){throw new IllegalArgumentException("书签正文编码无效",bad);}
+    }
+    private static final String EMPTY_DIALOGUE=hash(new byte[0]);
+    // The player hashes the current rendered text, including an empty page.
+    // Keep genuinely blank waits eligible after a bounded quiet period.
+    static int dialogQuietTicks(StoryState before,StoryState current){
+        if(before==null || !before.menu() || !"wd-dialog".equals(before.tag()) || !current.idlePage())return 0;
+        return EMPTY_DIALOGUE.equals(current.dialogue())?100:12;
     }
     static boolean savable(StoryState s){
         return (s.voting()||s.mode()==StoryState.Mode.WAIT)&&s.auto()==0&&s.skip()==0;

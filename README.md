@@ -12,18 +12,18 @@
 
 ## 安装
 
-**2.6.2 沿用协议 13。** 修复近距离看向大屏边缘时画面变黑的问题。安装和联机时请使用配套版本。详见[近距离显示修复](RELEASE-2.6.2.md)、[入口识别说明](RELEASE-2.6.1.md)、[已知问题](RELEASE-2.6.0.md)和[验证记录](REQUIREMENTS.md)。
+**[2.6.3](RELEASE-2.6.3.md) 沿用协议 13。** 内置配套 KRKR 引擎，改进连续跳转、房间书签和引擎工具栏。联机时请将客户端与服务端一起升级。
 
 1. 使用 Minecraft Java 1.21.1、Java 21 和 NeoForge。验证环境为 NeoForge 21.1.268、Windows x64。
-2. 在 [GitHub Releases](https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.6.2) 下载 `WebDisplay-KRKR-2.6.2.jar`。退出游戏和服务端，移出旧版 WebDisplays、WebDisplay-KRKR 和独立 MCEF。客户端和独立服的 `mods/` 都只放一份同版本 JAR。依赖独立 MCEF 模组 ID 的其他模组可能不兼容。
-3. 客户端首次启动按需下载浏览器内核。玩 Gal 时优先复用本机缓存，缺少有效引擎时先从固定构建下载，再尝试主站。下载失败后，聊天栏会显示两个下载链接和本机保存路径。[手动安装与构建说明](BUILDING.md)
+2. 在 [GitHub Releases](https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.6.3) 下载 `WebDisplay-KRKR-2.6.3.jar`。退出游戏和服务端，移出旧版 WebDisplays、WebDisplay-KRKR 和独立 MCEF。客户端和独立服的 `mods/` 都只放一份同版本 JAR。依赖独立 MCEF 模组 ID 的其他模组可能不兼容。
+3. 客户端首次启动按需下载浏览器内核。KRKR 引擎随 JAR 提供，进入 Gal 时自动校验并更新本机缓存。见[安装与构建说明](BUILDING.md)。
 
 ## 开始使用
 
 - 将屏幕方块铺成实心矩形，例如 5×3。空手右键启用，**Shift + 右键**打开设置。要拆屏，先选“停用整屏”，再逐块挖掉。
 - 将每款游戏的 XP3 放在 `config/webdisplay-krkr/游戏名/`，也可放入根目录直接含 XP3 的 ZIP。入口可以使用原来的文件名。多个启动包的特殊情况见[手动指定入口](RELEASE-2.6.1.md)。打开设置里的 **Gal** 页，选择“本机上传”或从“服务器游戏”启动。附近玩家会自动同步。
 - 手持远程键盘对准屏幕右键开始输入，再次右键退出。激光笔直接指向屏幕即可移动光标。
-- 首次下载 KRKR 引擎时，顶部 Boss 条显示来源、进度与速度。多人剧情发生偏差时会自动尝试校准。需要手动处理时进入 **Gal → 恢复**，可以跟随基准玩家或仅重连本机。管理者可以切换基准玩家。
+- 从 JAR 安装 KRKR 引擎时，顶部进度条显示解包和校验状态。多人剧情发生偏差时会自动尝试校准。需要手动处理时进入 **Gal → 恢复**，可以跟随基准玩家或仅重连本机。管理者可以切换基准玩家。
 - 若有人仍在 Gal 自带设置里，请先关闭设置。聊天中可以提前投票，选项对齐后再结算。
 
 本项目不附带游戏。请只使用可信且有权分享的游戏包。移植版、加密包或依赖特殊插件的作品可能无法运行。

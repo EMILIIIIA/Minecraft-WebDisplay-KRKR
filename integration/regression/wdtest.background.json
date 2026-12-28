@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "krkrcraft.test.background",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["NoPointerMixin", "BackgroundWindowMixin"],
+  "injectors": {"defaultRequire": 1}
+}
