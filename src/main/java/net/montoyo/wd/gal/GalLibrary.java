@@ -55,6 +55,18 @@ public final class GalLibrary {
         return f.matches("(?iu)(?:[\\p{L}\\p{N} _().+-]{1,120}\\.xp3|patch\\.tjs)") && !f.startsWith(".");
     }
     private static boolean file(Path p) {return Files.isRegularFile(p,NOFOLLOW_LINKS);}
+    // A test launcher can pin one absolute input for a symbolic link. Never
+    // follow a library entry chosen by the game, a peer or a saved world.
+    static Path pinnedInput(Path link,String property) throws IOException {
+        String configured=System.getProperty(property,"");
+        if(configured.isBlank() || !Files.isSymbolicLink(link))
+            throw new IOException("缺少本次测试指定的符号链接");
+        Path input=Path.of(configured);
+        if(!input.isAbsolute() || !input.equals(input.normalize()) || !file(input)
+                || !input.equals(input.toRealPath()) || !input.equals(link.toRealPath()))
+            throw new IOException("符号链接与本次指定的本地文件不一致");
+        return input;
+    }
     private static String base(Path p) {return p.getFileName().toString();}
     private static MessageDigest digest() {
         try{return MessageDigest.getInstance("SHA-256");}catch(Exception e){throw new IllegalStateException(e);}
@@ -201,7 +213,9 @@ public final class GalLibrary {
             if(out.size()>=MAX_GAMES)break;
             try {
                 String key=base(p).toLowerCase(Locale.ROOT);
-                boolean zip=key.endsWith(".zip") && file(p);
+                boolean linked=key.endsWith(".zip") && Files.isSymbolicLink(p);
+                Path input=linked?pinnedInput(p,"wdtest.zipInput"):p;
+                boolean zip=key.endsWith(".zip") && file(input);
                 List<Path> files;
                 String hint="";
                 if(Files.isDirectory(p,NOFOLLOW_LINKS)){
@@ -211,7 +225,7 @@ public final class GalLibrary {
                     if(files.stream().noneMatch(f->localXp3(base(f))))continue;
                     if(!hasData)hint=entryHint(p.resolve("webdisplay-entry.txt"));
                 }else if(zip||(!loose && key.endsWith(".xp3") && file(p))){
-                    files=List.of(p);
+                    files=List.of(input);
                     if(zip)hint=entryHint(p.resolveSibling(base(p)+".entry.txt"));
                 }else continue;
                 String stamp=stamp(files)+(hint.isEmpty()?"":"entry="+hint);
@@ -220,8 +234,9 @@ public final class GalLibrary {
                 if(prev!=null&&prev.stamp.equals(stamp)&&file(prev.game.path)&&Files.size(prev.game.path)==prev.game.size) g=prev.game;
                 else {
                     String label=name(p.equals(dir)?"data":base(p).replaceFirst("(?i)(?:-[a-f0-9]{12})?\\.(zip|xp3)$",""));
-                    boolean direct=zip&&standardZip(p);
-                    Path pkg=direct?p:packaged(dir,p,files,stamp,zip,hint);
+                    boolean direct=zip&&standardZip(input);
+                    if(linked && !direct)continue; // A linked input must never be repacked.
+                    Path pkg=direct?input:packaged(dir,p,files,stamp,zip,hint);
                     validate(pkg);
                     String sha=direct?hash(pkg):base(pkg).substring(0,64);
                     g=new Game(label,sha,Files.size(pkg),pkg);

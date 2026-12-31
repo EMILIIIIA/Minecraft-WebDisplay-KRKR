@@ -1,0 +1,188 @@
+diff --git a/cpp/core/visual/LayerIntf.cpp b/cpp/core/visual/LayerIntf.cpp
+--- a/cpp/core/visual/LayerIntf.cpp
++++ b/cpp/core/visual/LayerIntf.cpp
+@@ -8430,10 +8430,10 @@
+ 
+ //---------------------------------------------------------------------------
+ tjs_uint64 tTJSNI_BaseLayer::GetTransTick() {
+     if(!UseTransTickCallback) {
+-        // just use TVPGetTickCount() as a source
+-        return TVPGetTickCount();
++        // Use the same origin as continuous visual events.
++        return TVPGetPresentationTick();
+     } else {
+         // call TransTickCallback to receive result
+         tTJSVariant res;
+         TransTickCallback.FuncCall(0, nullptr, nullptr, &res, 0, nullptr,
+diff --git a/cpp/core/utils/TickCount.cpp b/cpp/core/utils/TickCount.cpp
+--- a/cpp/core/utils/TickCount.cpp
++++ b/cpp/core/utils/TickCount.cpp
+@@ -130,5 +130,34 @@
+ //---------------------------------------------------------------------------
+ // TVPStartTickCount
+ //---------------------------------------------------------------------------
+ void TVPStartTickCount() { TVPWatchThreadInit(); }
++
++#ifdef __EMSCRIPTEN__
++#include <atomic>
++// Per Web VM. Advance in discrete steps only, with no rate switch or
++// timer left to undo. Retain elapsed time so later ticks never go back.
++static std::atomic<tjs_uint64> TVPPresentationOffset{0};
++
++tjs_uint64 TVPGetPresentationTick(bool *stepped) {
++    const auto offset = TVPPresentationOffset.load(std::memory_order_relaxed);
++    if(stepped) {
++        static thread_local tjs_uint64 previous = 0;
++        *stepped = previous != offset;
++        previous = offset;
++    }
++    return TVPGetTickCount() + offset;
++}
++
++bool TVPStepPresentation() {
++    // Called only by the script thread. Do not let a catch-up burst of
++    // timer events advance more than once per real sampling interval.
++    static tjs_uint64 last = 0;
++    const auto now = TVPGetTickCount();
++    if(now < last + 50)
++        return false;
++    last = now;
++    TVPPresentationOffset.fetch_add(600, std::memory_order_relaxed);
++    return true;
++}
++#endif
+ //---------------------------------------------------------------------------
+diff --git a/cpp/core/utils/TickCount.h b/cpp/core/utils/TickCount.h
+--- a/cpp/core/utils/TickCount.h
++++ b/cpp/core/utils/TickCount.h
+@@ -15,8 +15,19 @@
+ 
+ //---------------------------------------------------------------------------
+ TJS_EXP_FUNC_DEF(tjs_uint64, TVPGetTickCount, ());
+ 
++// Playback time for script timers, continuous effects and visual transitions.
++#ifdef __EMSCRIPTEN__
++tjs_uint64 TVPGetPresentationTick(bool *stepped = nullptr);
++bool TVPStepPresentation();
++#else
++inline tjs_uint64 TVPGetPresentationTick(bool *stepped = nullptr) {
++    if(stepped) *stepped = false;
++    return TVPGetTickCount();
++}
++#endif
++
+ extern tjs_uint32 TVPGetRoughTickCount32();
+ 
+ extern void TVPStartTickCount();
+ // this must be called before TVPGetTickCount(), in main thread.
+diff --git a/cpp/core/base/impl/SystemImpl.cpp b/cpp/core/base/impl/SystemImpl.cpp
+--- a/cpp/core/base/impl/SystemImpl.cpp
++++ b/cpp/core/base/impl/SystemImpl.cpp
+@@ -710,13 +710,21 @@
+     TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(
+         /*object to register*/ cls,
+         /*func. name*/ inform)
+     //----------------------------------------------------------------------
++#ifdef __EMSCRIPTEN__
++    TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ wdStepPresentation) {
++        const bool advanced = TVPStepPresentation();
++        if(result) *result = (tjs_int)advanced;
++        return TJS_S_OK;
++    }
++    TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(cls, wdStepPresentation)
++#endif
+     TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ getTickCount) {
+         if(result) {
+             TVPStartTickCount();
+ 
+-            *result = (tjs_int64)TVPGetTickCount();
++            *result = (tjs_int64)TVPGetPresentationTick();
+         }
+         return TJS_S_OK;
+     }
+     TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(
+diff --git a/cpp/core/base/EventIntf.cpp b/cpp/core/base/EventIntf.cpp
+--- a/cpp/core/base/EventIntf.cpp
++++ b/cpp/core/base/EventIntf.cpp
+@@ -958,9 +958,9 @@
+ #if defined(KRKR2_WASMTIME_DIAGNOSTICS)
+     ++TVPWasmtimeContinuousDeliverCount;
+ #endif
+     TVPStartTickCount();
+-    tjs_uint64 tick = TVPGetTickCount();
++    tjs_uint64 tick = TVPGetPresentationTick();
+ #if defined(KRKR2_WASMTIME_DIAGNOSTICS)
+     if(TVPWasmtimeContinuousTickCount <
+        static_cast<int>(std::size(TVPWasmtimeContinuousTicks))) {
+         TVPWasmtimeContinuousTicks[TVPWasmtimeContinuousTickCount] =
+diff --git a/cpp/core/utils/win32/TimerImpl.cpp b/cpp/core/utils/win32/TimerImpl.cpp
+--- a/cpp/core/utils/win32/TimerImpl.cpp
++++ b/cpp/core/utils/win32/TimerImpl.cpp
+@@ -114,9 +114,10 @@
+ //---------------------------------------------------------------------------
+ void tTVPTimerThread::Execute() {
+     while(!GetTerminated()) {
+         tjs_uint64 step_next = (tjs_uint64)(tjs_int64)-1L; // invalid value
+-        tjs_uint64 curtick = TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS;
++        bool stepped = false;
++        tjs_uint64 curtick = TVPGetPresentationTick(&stepped) << TVP_SUBMILLI_FRAC_BITS;
+         tjs_uint32 sleeptime;
+ 
+         { // thread-protected
+             tTJSCriticalSectionHolder holder(TVPTimerCS);
+@@ -133,9 +134,9 @@
+                 if(item->GetNextTick() < curtick) {
+                     tjs_uint n = static_cast<tjs_uint>(
+                         (curtick - item->GetNextTick()) / item->GetInterval());
+                     n++;
+-                    if(n > 40) {
++                    if(n > 40 || (stepped && n > 1)) {
+                         // too large amount of event at once; discard
+                         // rest
+                         item->Trigger(1);
+                         any_triggered = true;
+@@ -277,9 +278,9 @@
+         tTJSCriticalSectionHolder holder(TVPTimerCS);
+ 
+         item->InternalSetEnabled(enabled);
+         if(enabled) {
+-            item->SetNextTick((TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS) +
++            item->SetNextTick((TVPGetPresentationTick() << TVP_SUBMILLI_FRAC_BITS) +
+                               item->GetInterval());
+         } else {
+             item->CancelEvents();
+             item->ZeroPendingCount();
+@@ -298,9 +299,9 @@
+         item->InternalSetInterval(interval);
+         if(item->GetEnabled()) {
+             item->CancelEvents();
+             item->ZeroPendingCount();
+-            item->SetNextTick((TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS) +
++            item->SetNextTick((TVPGetPresentationTick() << TVP_SUBMILLI_FRAC_BITS) +
+                               item->GetInterval());
+         }
+     } // end-of-thread-protected
+ 
+@@ -325,9 +326,10 @@
+     if(!TVPTimerThread)
+         return;
+     tTJSCriticalSectionHolder holder(TVPTimerThread->TVPTimerCS);
+ 
+-    tjs_uint64 curtick = TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS;
++    bool stepped = false;
++    tjs_uint64 curtick = TVPGetPresentationTick(&stepped) << TVP_SUBMILLI_FRAC_BITS;
+     std::vector<tTJSNI_Timer *>::iterator i;
+     for(i = TVPTimerThread->List.begin(); i != TVPTimerThread->List.end();
+         i++) {
+         tTJSNI_Timer *item = *i;
+@@ -338,9 +340,9 @@
+         if(item->GetNextTick() < curtick) {
+             tjs_uint n = static_cast<tjs_uint>(
+                 (curtick - item->GetNextTick()) / item->GetInterval());
+             n++;
+-            if(n > 40) {
++            if(n > 40 || (stepped && n > 1)) {
+                 // too large amount of event at once; discard rest
+                 item->Trigger(1);
+                 item->SetNextTick(curtick + item->GetInterval());
+             } else {

@@ -1,0 +1,47 @@
+// Synthetic one-shot conductor and equal-duration control. Both live in
+// the same VM; calculate wall time by subtracting only accepted steps.
+global.testClockStart=System.getTickCount();
+global.testClockStepCount=0;
+global.testClockFires=0;
+global.testClockElapsed=function(){
+    return System.getTickCount()-global.testClockStart-600*global.testClockStepCount;
+};
+global.testClockResult=-1;
+global.testClockSide=-1;
+global.testClockActive=new Timer(function(){
+    global.testClockFires++;
+    global.testClockResult=testClockElapsed();
+    global.testClockActive.enabled=false;
+},"");
+global.testClockOther=new Timer(function(){
+    global.testClockSide=testClockElapsed();
+    global.testClockOther.enabled=false;
+},"");
+global.testClockActive.interval=global.testClockOther.interval=2100;
+global.testClockActive.enabled=global.testClockOther.enabled=true;
+global.testClockConductor=%["mWait"=>2,"status"=>2,"timeOutTimer"=>global.testClockActive,
+    "waitUntil"=>%["timeout"=>function(){}],"lastTagName"=>"wait","curStorage"=>"stage.ks",
+    "curLabel"=>"*entry","curLine"=>2,"curPos"=>5,"callStackDepth"=>1];
+var tk=global.kag;
+tk.mainConductor=global.testClockConductor;
+tk.transShowing=0;
+tk.clickWaiting=false;
+tk.autoMode=tk.skipMode=tk.selectShowing=0;
+global.wdRoomSerial=global.wdLoaded=31;
+global.wdLoadWait=%["serial"=>31,"cursor"=>"","tag"=>"","steps"=>0,"warmed"=>false,
+                     "samples"=>0,"ticks"=>0];
+var permit=[31];permit.save("file://./wd-restore-wait.txt");
+global.testClockPoll=new Timer(function(){
+    if(global.testClockActive.enabled && global.testClockStepCount<5){
+        wdLoadWaitTick(global.kag, global.testClockConductor,"RUN","");
+        if(typeof global.wdLoadWait=="Object") global.testClockStepCount=global.wdLoadWait.steps;
+    }
+    if(global.testClockSide>=0 || testClockElapsed()>5000){
+        global.testClockPoll.enabled=false;
+        System.inform("WD-ISOLATION "+global.testClockResult+" "+global.testClockSide+" "+
+            global.testClockStepCount+" "+global.testClockFires+" "+global.testClockActive.interval);
+    }
+},"");
+global.testClockPoll.interval=85;
+global.testClockPoll.capacity=1;
+global.testClockPoll.enabled=true;

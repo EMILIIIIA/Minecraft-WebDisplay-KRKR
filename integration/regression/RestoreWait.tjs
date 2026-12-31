@@ -1,0 +1,415 @@
+// Synthetic KAG window in the actual Web player. No game data or timers.
+global.restoreCount=0;
+global.restoreErrors="";
+global.restoreHits=0;
+function expectRestore(value){
+    global.restoreCount++;
+    if(!value)global.restoreErrors+=global.restoreCount+" ";
+}
+var c=%["curStorage"=>"unit.ks","curLabel"=>"*here","curLine"=>3,"curPos"=>2,
+        "callStackDepth"=>1,"lastTagName"=>"wt"];
+var k=%["mainConductor"=>c,"clickWaiting"=>false,"selectShowing"=>false,
+        "autoMode"=>0,"skipMode"=>0,"panelShowing"=>false,"inSystemMenu"=>0,
+        "usingExtraConductor"=>0,"configShowing"=>0,"panelModal"=>0,"transShowing"=>1];
+
+k.onPrimaryClickByKey=function(){global.restoreHits++;};
+global.kag=k;
+global.wdRoomSerial=global.wdLoaded=17;
+function resetRestore(){
+    global.wdLoadWait=%["serial"=>17,"cursor"=>"","tag"=>"","steps"=>0,"warmed"=>false,
+                        "samples"=>0,"ticks"=>0];
+    global.restoreHits=0;
+}
+function runRestore(n,mode="RUN"){
+    for(var j=0;j<n && typeof global.wdLoadWait=="Object";j++)
+        wdLoadWaitTick(k,c,mode,"");
+}
+function allowRestore(n){
+    var data=[n];data.save("file://./wd-restore-wait.txt");
+}
+
+allowRestore(16);
+resetRestore();runRestore(10);
+expectRestore(global.wdLoadWait.steps==0);
+allowRestore(17);
+resetRestore();runRestore(4);
+expectRestore(global.wdLoadWait.steps==0);
+var before=System.getTickCount();
+runRestore(1);
+expectRestore(global.wdLoadWait.steps==1 && System.getTickCount()-before>=600);
+runRestore(1,"WAIT");runRestore(10);
+expectRestore(!global.restoreHits && typeof global.wdLoadWait=="void");
+k.transShowing=0;c.lastTagName="wait";
+resetRestore();runRestore(4);c.curLine++;runRestore(7);
+expectRestore(typeof global.wdLoadWait=="void");
+resetRestore();runRestore(4);global.wdLoaded++;runRestore(7);global.wdLoaded--;
+expectRestore(typeof global.wdLoadWait=="void");
+var flags=["selectShowing","clickWaiting","autoMode","skipMode","panelShowing","usingExtraConductor","inSystemMenu"];
+for(var i=0;i<flags.count;i++){
+    resetRestore();runRestore(4);k[flags[i]]=1;runRestore(1);k[flags[i]]=0;runRestore(7);
+    expectRestore(!global.restoreHits && typeof global.wdLoadWait=="void");
+}
+var stops=["CHOICE","BLOCK","MENU","PAUSE","INTRO","STOP","TEXT"];
+for(var i=0;i<stops.count;i++){
+    resetRestore();runRestore(4);runRestore(1,stops[i]);runRestore(10);
+    expectRestore(!global.restoreHits && typeof global.wdLoadWait=="void");
+}
+var movies=["movie","wm","sysmovie","playvideo"];
+for(var i=0;i<movies.count;i++){
+    resetRestore();runRestore(4);c.lastTagName=movies[i];runRestore(1);c.lastTagName="wt";runRestore(10);
+    expectRestore(!global.restoreHits && typeof global.wdLoadWait=="void");
+}
+resetRestore();runRestore(4);global.wdLoadWait.steps=1;allowRestore(0);runRestore(2);
+expectRestore(typeof global.wdLoadWait=="void");
+resetRestore();global.wdLoadWait.ticks=640;runRestore(1);
+expectRestore(typeof global.wdLoadWait=="void");
+resetRestore();
+expectRestore(!wdWarmBlank("wt",""));
+global.wdLoadWait.warmed=true;
+expectRestore(wdWarmBlank("wt","") && wdWarmBlank("wait",""));
+expectRestore(!wdWarmBlank("wt","visible") && !wdWarmBlank("p",""));
+expectRestore(wdWarmBlank("",""));
+global.wdLoadWait.ticks=12;
+expectRestore(!wdWarmBlank("",""));
+
+// A real click is only reusable while the same local control is hit.
+global.wdFixtureControl=%["name"=>"newgame","left"=>50,"top"=>5,
+        "width"=>90,"height"=>24,"enabled"=>1,"visible"=>1,"opacity"=>255,"__wd_ownerId"=>1];
+k.primaryLayer=%["width"=>640,"height"=>360];
+k.primaryLayer.getLayerAt=function(x,y){return global.wdFixtureControl;};
+var hit=wdEntryButton(k,80,20);
+expectRestore(hit=="80,20,640,360,50,5,90,24,newgame");
+expectRestore(wdPriorEntry(k,hit).count==5);
+global.wdFixtureControl.top++;
+expectRestore(!wdPriorEntry(k,hit).count);
+global.wdFixtureControl.top--;
+global.wdFixtureControl.name="other";
+expectRestore(!wdPriorEntry(k,hit).count);
+global.wdFixtureControl.name="newgame";
+global.wdFixtureControl.enabled=0;
+expectRestore(!wdPriorEntry(k,hit).count);
+expectRestore(!wdPriorEntry(k,"").count);
+// Only a cold load can use an unambiguous single row. Checked in the Web VM.
+k.transShowing=0;
+k.primaryLayer.children=[];
+var names=["start","load","config","exit","homepage"];
+for(var i=0;i<names.count;i++){
+    k.primaryLayer.children.add(%["name"=>names[i],"visible"=>1,"enabled"=>1,"opacity"=>255,
+        "left"=>(i*90+3),"top"=>61,"height"=>22,"width"=>78,"children"=>[]]);
+}
+k.primaryLayer.getLayerAt=function(x,y){
+    var all=global.kag.primaryLayer.children;
+    for(var j=0;j<all.count;j++){
+        var b=all[j];
+        if(b.left<=x && x<b.left+b.width && b.top<=y && y<b.top+b.height)return b;
+    }
+    return null;
+};
+var row=k.primaryLayer.children;
+expectRestore(!wdTitlePoint(k,false).count);
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[4].name="choice";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[4].top+=38;
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[4].name="badge";
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[4].top-=38;
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[4].name="newgame";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[4].name="homepage";
+row[2].top+=30;
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[2].top-=30;
+row[1].enabled=0;
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[1].enabled=1;
+k.selectShowing=1;
+expectRestore(!wdTitlePoint(k,false,true).count);
+k.selectShowing=0;
+k.panelModal=1;
+expectRestore(!wdTitlePoint(k,false,true).count);
+k.panelModal=0;
+expectRestore(wdTitlePoint(k,false,true).count==5);
+
+// A progressed profile may have additional galleries and numbered
+// utility controls. The only eligible action is still the unique Start.
+expectRestore(wdTitleUtility("exit2")=="exit" && wdTitleUtility("hp_1")=="web");
+expectRestore(wdTitleUtility("newgame2")=="" && wdTitleUtility("route1")=="");
+expectRestore(wdTitleUtility("endgame1234")=="" && wdTitleUtility("load3")=="");
+row[3].name="endgame2";
+row[4].name="hp2";
+for(var icon=0;icon<2;icon++){
+    row.add(%["name"=>(icon?"extras":"gallery"),"visible"=>1,"enabled"=>1,"opacity"=>255,
+         "left"=>(453+icon*90),"top"=>61,"height"=>22,"width"=>78,"children"=>[]]);
+}
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[6].name="album";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[6].name="select";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[6].name="exit";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[6].name="start2";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[6].name="extra";
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[5].name="omake";
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[6].name="bonus";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[5].name="extras";
+row[6].name="bonus";
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[6].name="extra";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[6].name="newgame";
+expectRestore(!wdTitlePoint(k,false,true).count);
+row[6].name="omake";
+row.add(%["name"=>"badge","visible"=>1,"enabled"=>1,"opacity"=>255,
+         "left"=>23,"top"=>12,"height"=>22,"width"=>35,"children"=>[]]);
+expectRestore(wdTitlePoint(k,false,true).count==5);
+row[7].top=64;
+row[7].left=532;
+row[7].width=9;
+expectRestore(!wdTitlePoint(k,false,true).count);
+row.erase(7);
+row.erase(6);
+row.erase(5);
+
+// Extra vertical title controls may aid recognition, never act as Start.
+var verticalNames=["quit","setting","flowchart","load","start"];
+for(var vi=0;vi<row.count;vi++){
+    row[vi].name=verticalNames[vi];
+    row[vi].left=131;
+    row[vi].top=30+45*vi;
+}
+expectRestore(!wdTitlePoint(k,false).count);
+expectRestore(!wdTitlePoint(k,false,true).count);
+var warmPoint=wdTitlePoint(k,false,false,true);
+expectRestore(warmPoint.count==5 && k.primaryLayer.getLayerAt(warmPoint[0],warmPoint[1])===row[4]);
+row[2].name="route";
+expectRestore(!wdTitlePoint(k,false,false,true).count);
+row[2].name="start";
+expectRestore(!wdTitlePoint(k,false,false,true).count);
+row[2].name="flowchart";
+row[1].left+=100;
+expectRestore(!wdTitlePoint(k,false,false,true).count);
+row[1].left-=100;
+row[3].enabled=0;
+expectRestore(!wdTitlePoint(k,false,false,true).count);
+row[3].enabled=1;
+k.selectShowing=1;
+expectRestore(!wdTitlePoint(k,false,false,true).count);
+k.selectShowing=0;
+expectRestore(wdTitlePoint(k,false,false,true).count==5);
+
+// A custom image can have zero redraw text. Do not infer an inherited
+// wait from missing text alone, nor expose an unrelated message layer.
+k.current=%["redrawTextStates"=>[["clear"],["image","sample"]]];
+expectRestore(wdStoryDialogue(k)=="");
+k.current.redrawTextStates.add(["processCh","X"]);
+k.current.redrawTextStates.add(["processCh","Y"]);
+expectRestore(wdStoryDialogue(k)=="XY");
+k.current.redrawTextStates.add(["clear"]);
+expectRestore(wdStoryDialogue(k)=="");
+global.wdLoadWait=void;
+expectRestore(!wdWarmBlank("p","") && !wdWarmBlank("s","") && !wdWarmBlank("wait",""));
+global.wdBoxSample="old";
+wdBoxTick(k,c,"WAIT","");
+expectRestore(global.wdBoxSample=="");
+global.wdBoxSample="old";
+wdBoxTick(k,c,"CHOICE","X");
+expectRestore(global.wdBoxSample=="");
+
+// Only one live foreground window can supplement an empty WAIT.
+var msg=%["visible"=>1,"enabled"=>1,"opacity"=>255,"width"=>320,"height"=>60,
+    "parent"=>%["visible"=>1,"opacity"=>255],"redrawTextStates"=>[["processCh","X"]]];
+k.fore=%["messages"=>[k.current,msg]];
+k.back=%["messages"=>[msg]];
+k.clickWaiting=1;c.lastTagName="p";
+expectRestore(wdStoryDialogue(k)=="X");
+msg.visible=0;expectRestore(wdStoryDialogue(k)=="");
+msg.visible=1;msg.parent.opacity=0;expectRestore(wdStoryDialogue(k)=="");
+msg.parent.opacity=255;k.fore.messages.add(msg);
+expectRestore(wdStoryDialogue(k)=="");
+k.fore.messages.pop();k.selectShowing=1;
+expectRestore(wdStoryDialogue(k)=="");
+k.selectShowing=0;c.lastTagName="wait";
+expectRestore(wdStoryDialogue(k)=="");
+k.clickWaiting=0;
+
+// Only a stationary, noninteractive opening movie can authorize one
+// native skip. Waiting for a cold bookmark does not replace that check.
+function sampleOpeningMovie(amount){
+    var marks=0;
+    for(var n=0;n<amount;n++){
+        wdOpeningTick(global.kag,global.kag.mainConductor,"RUN");
+        if(global.wdIntroMovie)marks++;
+    }
+    return marks;
+}
+global.wdOpening=true;
+global.wdLoaded=global.wdWarmPhase=global.wdStarting=global.wdIntroTicks=0;
+global.wdEnteredStory=false;
+global.wdIntroBudget=24;
+global.wdIntroKey="";
+global.restoreHits=0;
+k.transShowing=0;
+for(var i=0;i<movies.count;i++){
+    c.lastTagName=movies[i];
+    expectRestore(sampleOpeningMovie(4)==0);
+    c.curPos++;
+    expectRestore(sampleOpeningMovie(4)==0);
+    expectRestore(sampleOpeningMovie(1)==1 && sampleOpeningMovie(12)==0);
+}
+var gates=["autoMode","skipMode","clickWaiting","selectShowing","panelShowing","transShowing","inSystemMenu"];
+for(var i=0;i<gates.count;i++){
+    c.curLine++;
+    k[gates[i]]=1;
+    expectRestore(sampleOpeningMovie(7)==0);
+    k[gates[i]]=0;
+    expectRestore(sampleOpeningMovie(4)==0 && sampleOpeningMovie(1)==1);
+}
+wdOpeningTick(k,c,"STOP");
+c.curLine++;
+expectRestore(!global.wdOpening && sampleOpeningMovie(12)==0);
+global.wdOpening=true;
+global.wdLoaded=17;
+expectRestore(sampleOpeningMovie(12)==0 && !global.wdOpening);
+global.wdLoaded=0;
+global.wdOpening=true;
+global.wdEnteredStory=true;
+expectRestore(sampleOpeningMovie(12)==0 && !global.restoreHits);
+global.wdEnteredStory=false;
+global.wdLoaded=17;
+global.wdOpening=true;
+global.wdIntroKey="";
+global.wdIntroBudget=24;
+global.wdIntroTicks=0;
+
+// A live command can arrive after the sampled WAIT has gone. It must
+// neither run on a later page nor force a timeout while playback is live.
+function queueAdvanceForCheck(id,command,probe){
+    var data=[id,command,probe];data.save("file://./wd-advance.txt");
+}
+global.wdProbeId=11;
+global.wdControlSerial=global.wdJumpReceipt=3;
+global.wdHold=global.wdPages=0;
+global.wdFast=global.wdReveal=false;
+global.restoreHits=0;
+queueAdvanceForCheck(4,-1,11);
+expectRestore(wdAdvance(k,c,"RUN","","")==0);
+expectRestore(global.wdControlSerial==4 && global.wdJumpReceipt==-4);
+expectRestore(wdAdvance(k,c,"WAIT","next","")==0 && global.wdJumpReceipt==-4);
+queueAdvanceForCheck(5,-2,10);
+expectRestore(wdAdvance(k,c,"TEXT","","")==0 && global.wdJumpReceipt==-5);
+queueAdvanceForCheck(6,-1,0);
+expectRestore(wdAdvance(k,c,"RUN","","")==0 && global.wdControlSerial==5);
+queueAdvanceForCheck(6,1,1);
+expectRestore(wdAdvance(k,c,"RUN","","")==0 && global.wdControlSerial==5);
+queueAdvanceForCheck(6,-2,11);
+k.skipMode=1;
+expectRestore(wdAdvance(k,c,"WAIT","","")==0 && global.wdJumpReceipt==-6);
+k.skipMode=0;
+k.autoMode=1;
+queueAdvanceForCheck(7,-1,11);
+expectRestore(wdAdvance(k,c,"WAIT","","")==0 && global.wdJumpReceipt==-7);
+k.autoMode=0;
+global.wdJumpReceipt=7;
+expectRestore(wdAdvance(k,c,"RUN","","")==0 && global.wdJumpReceipt==7 && !global.restoreHits);
+queueAdvanceForCheck(0,0,0);
+global.wdProbeId=global.wdControlSerial=global.wdJumpReceipt=0;
+
+// The web bridge retains an actual page/line stop when a same-page
+// visual effect changes the last tag. Check the TJS live jump too,
+// including changes after the initial sample but before dispatch.
+global.wdCheckSerial=200;
+function verifyJumpWait(from,to,expected,mutate=0){
+    var id=++global.wdCheckSerial;
+    var sync=[id,0,0];sync.save("file://./wd-sync.txt");
+    k.clickWaiting=1;k.autoMode=k.skipMode=k.selectShowing=k.transShowing=0;
+    global.wdJumpCaps=3;
+    global.wdHold=global.wdPages=0;
+    global.wdSeeking=false;
+    c.curLine=id;c.lastTagName=from;
+    var text=mutate==1?"":"fixture";
+    wdProbeTick(k,c,"WAIT",text,"route");
+    c.lastTagName=to;
+    if(mutate==2)c.curLine++;
+    if(mutate==3)c.curPos++;
+    if(mutate==4)c.callStackDepth++;
+    if(mutate==5)text+="!";
+    var chart=mutate==6?"else":"route";
+    if(mutate==7)global.wdLoaded++;
+    if(mutate==8)global.wdStoryBranch++;
+    var kind=(id%2)?-1:-2;
+    queueAdvanceForCheck(id,kind,id);
+    global.wdCompactSerial=id;
+    var action=wdAdvance(k,c,"WAIT",text,chart);
+    expectRestore(action==(expected?kind:0) && global.wdJumpReceipt==-id);
+    if(mutate==3)c.curPos--;
+    if(mutate==4)c.callStackDepth--;
+    if(mutate==7)global.wdLoaded--;
+    if(mutate==8)global.wdStoryBranch--;
+}
+verifyJumpWait("p","p",true);
+verifyJumpWait("l","l",true);
+verifyJumpWait("p","quake",true);
+verifyJumpWait("p","stopquake",true);
+verifyJumpWait("l","quake",true);
+verifyJumpWait("l","stopquake",true);
+verifyJumpWait("p","l",false);
+verifyJumpWait("l","p",false);
+verifyJumpWait("p","wait",false);
+verifyJumpWait("quake","stopquake",false);
+for(var x=1;x<=8;x++)verifyJumpWait("p","quake",false,x);
+// Confirm an effect after the probe only if the same explicit stop
+// was already seen. Invalidate it across any interruption, even if the
+// old stop comes back and the rendered text still happens to match.
+function probeThroughEffect(action,accept){
+    var id=++global.wdCheckSerial;
+    k.clickWaiting=1;k.autoMode=k.skipMode=k.selectShowing=k.transShowing=0;
+    c.curLine=id;c.lastTagName="p";
+    wdProbeTick(k,c,"WAIT","same","route");
+    c.lastTagName="quake";
+    var sync=[id,0,0];sync.save("file://./wd-sync.txt");
+    wdProbeTick(k,c,"WAIT","same","route");
+    var kind=-1;
+    if(action=="run")wdProbeTick(k,c,"RUN","","route");
+    if(action=="menu")wdProbeTick(k,c,"MENU","","route");
+    if(action=="auto" || action=="skip" || action=="effect" || action=="choice"){
+        k.autoMode=int(action=="auto");k.skipMode=int(action=="skip");
+        k.selectShowing=int(action=="choice");k.transShowing=int(action=="effect");
+        wdProbeTick(k,c,"WAIT","same","route");
+        k.autoMode=k.skipMode=k.selectShowing=k.transShowing=0;
+    }
+    if(action=="text")wdProbeTick(k,c,"WAIT","new","route");
+    if(action=="owner")k.__wd_ownerId=++global.wdOwnerSerial;
+    if(action=="conductor")c.__wd_ownerId=++global.wdOwnerSerial;
+    if(action=="probe"){var newer=[id+1,0,0];newer.save("file://./wd-sync.txt");
+        wdProbeTick(k,c,"WAIT","same","route");global.wdCheckSerial++;}
+    if(action=="storage")c.curStorage="other.ks";
+    if(action=="label")c.curLabel="*there";
+    if(action=="notWaiting")k.clickWaiting=0;
+    if(action=="blank")wdProbeTick(k,c,"WAIT","","route");
+    if(action=="unrelated"){c.lastTagName="wait";wdProbeTick(k,c,"WAIT","same","route");}
+    if(action=="newLine"){c.lastTagName="l";wdProbeTick(k,c,"WAIT","same","route");}
+    c.lastTagName=action=="back"?"p":"stopquake";
+    queueAdvanceForCheck(id,kind,id);
+    global.wdCompactSerial=id;
+    var actual=wdAdvance(k,c,"WAIT","same","route");
+    expectRestore(actual==(accept?kind:0) && global.wdJumpReceipt==-id);
+    c.curStorage="unit.ks";c.curLabel="*here";k.clickWaiting=1;
+}
+probeThroughEffect("stay",true);
+probeThroughEffect("back",true);
+var denyAcross=["run","menu","auto","skip","effect","choice","text","owner","conductor","probe",
+                "storage","label","notWaiting","blank","unrelated","newLine"];
+for(var z=0;z<denyAcross.count;z++)probeThroughEffect(denyAcross[z],false);
+queueAdvanceForCheck(0,0,0);
+var noSync=[0,0,0];noSync.save("file://./wd-sync.txt");
+global.wdCompactSerial=global.wdControlSerial=global.wdJumpReceipt=global.wdProbeId=0;
+global.wdStopAt=global.wdStopKind=global.wdLiveWait=global.wdProbePage="";
+k.clickWaiting=0;

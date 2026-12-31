@@ -15,6 +15,37 @@ record GalClick(int id, int ticket, int step, Source source, boolean local,
             throw new IllegalArgumentException("Invalid click");
     }
 
+    // A common one-button notice can arrive in separate reports, especially
+    // just after the shared native jump. Keep its press in the ordinary
+    // queue while the other clients catch up. Equal views dispatch at once.
+    static boolean settlingNotice(StoryState scene,int age,boolean sharedSearch){
+        return scene!=null&&scene.notice()&&age<(sharedSearch?32:8);
+    }
+
+    // Compare each recipient to the same gesture. The age of the host's
+    // overlay says nothing about how far an uplink has progressed. A
+    // different page is evidence of a private notice only after the press
+    // has had a full grace interval and a fresh, settled report for NEXT.
+    enum NoticeScope { SHARED, PENDING, LOCAL }
+    static NoticeScope noticeScope(StoryState notice,StoryState other,StoryState previous,
+                                   int pressAge,boolean fresh){
+        if(notice==null||!notice.notice()||other==null)return NoticeScope.PENDING;
+        if(notice.equals(other))return NoticeScope.SHARED;
+        if(!fresh||settlingNotice(notice,pressAge,true)||!other.stable()||other.equals(previous)
+                ||other.mode()==StoryState.Mode.PAUSE&&!other.notice()
+                ||!other.clickable()&&!other.voting())return NoticeScope.PENDING;
+        return NoticeScope.LOCAL;
+    }
+
+    // Only two consecutive, shared left presses on menu surfaces can
+    // dismiss a checked option. Replays get fresh monotonically increasing tickets.
+    boolean menuPress(){
+        return !local && action.arg()==0 && (before.mode()==StoryState.Mode.STOP || before.menu());
+    }
+    boolean canDismissAfter(GalClick opener){
+        return opener!=null && opener.menuPress() && menuPress() &&
+                opener.ticket<ticket && opener.step+1==step;
+    }
     GalPacket dispatch(GalPacket room){
         String text=id+":"+ticket+":"+source+":"+(local?1:0)+":"+action.wire();
         return new GalPacket(GalPacket.Op.POINTER,room.pos(),room.face(),room.id(),step,text,before.wire());

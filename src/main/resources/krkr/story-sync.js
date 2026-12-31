@@ -78,6 +78,17 @@
     return new Uint8Array(a.buffer);
   }
   let epoch=0, mounted=false, latest=null, busy=false, revision=0;
+  // KAG can leave a visual effect in lastTagName when a confirmation
+  // closes over a click wait. Retain only an observed page/line stop, never
+  // infer one from the effect itself. The key contains no plaintext dialogue.
+  let heldStop=null;
+  function stopTag(mode,tag,idle,key) {
+    if(mode==='MENU' && (tag==='wd-dialog'||tag==='wd-transition'))return tag;
+    if(idle && (tag==='p'||tag==='l'))heldStop={key,tag};
+    else if(idle && (tag==='quake'||tag==='stopquake') && heldStop?.key===key)return heldStop.tag;
+    else heldStop=null;
+    return tag;
+  }
   let acknowledged=0, queued=0, pendingSince=0, timeouts=0;
   async function deliver() {
     if (busy) return;
@@ -143,14 +154,22 @@
     return raw;
   }
   let hoverSerial=0;
-  let active=0, canAdvance=false, movie=null, opening=true, introTimer=0, inputTimer=0;
+  let active=0, canAdvance=false, movie=null, opening=true, skippedOpening='', inputTimer=0;
   function endOpening() {
     opening=false;
-    clearTimeout(introTimer);
-    if (mounted) window.VLFS.registerOverlayFile('/wd-opening.txt',wide('0\n'));
+    skippedOpening='';
+  }
+  // The bookmark acknowledgement precedes the first live dialogue. Keep
+  // this local permission separate from the file transfer and opening skip.
+  let waitLoad=0, bootstrapPress=null;
+  function endRestoreWait() {
+    if (!waitLoad) return;
+    waitLoad=0;
+    window.VLFS.registerOverlayFile('/wd-restore-wait.txt',wide('0\n'));
   }
   function reply(id,body) {
     if(id!==active)return;
+    endRestoreWait();
     active=0;
     fetch('room-'+id,{method:'POST',body,cache:'no-store'}).catch(()=>{});
   }
@@ -211,6 +230,7 @@
   let fault=false, reported=false;
   function reportTrap(data,source) {
     if(!mounted||reported)return;
+    endRestoreWait();
     fault=true;
     reported=true;
     stamp('trap');
@@ -311,7 +331,10 @@
   function pointerStage(id,stage) {
     window.VLFS.registerOverlayFile('/wd-pointer.txt',wide(id+'\n'+stage+'\n'));
   }
+  window.addEventListener('keydown',endRestoreWait,true);
+  window.addEventListener('wheel',endRestoreWait,true);
   window.addEventListener('mousedown',event=>{
+    if(event!==bootstrapPress) endRestoreWait();
     if(!pointer||fault||pointer.down||event.button!==pointer.button)return;
     pointer.down=true;
     window.WDStory.user(pointer.step);
@@ -326,16 +349,51 @@
       pointerStage(pending.id,2);
     },0);
   },true);
+  // Local-only bootstrap for a pending cold load. Positions are ephemeral
+  // hit tests in this instance's own canvas. No click enters the room log.
+  let preparing=0, prepareStep=0;
+  function prepareClick(id,fields) {
+    if (!preparing || id!==preparing || id!==active || fault || pointer || fields.length!==5) return;
+    const [step,x,y,w,h]=fields;
+    if (!fields.every(Number.isSafeInteger) || step!==prepareStep+1 || step>2 || w<=0 || h<=0 ||
+        w>16384 || h>16384 || x<0 || y<0 || x>=w || y>=h) return;
+    prepareStep=step;
+    setTimeout(()=>{
+      if (id!==active || id!==preparing || prepareStep!==step || fault || pointer) return;
+      const canvas=document.getElementById('canvas');
+      if (!canvas) return;
+      const box=canvas.getBoundingClientRect(), scale=Math.min(box.width/w,box.height/h);
+      if (!(scale>0)) return;
+      const clientX=Math.floor(box.left+box.width/2+(x-w/2)*scale);
+      const clientY=Math.floor(box.top+box.height/2+(y-h/2)*scale);
+      if (document.elementFromPoint(clientX,clientY)!==canvas) return;
+      // This token is valid only during the local title bootstrap. Clear
+      // it before waiting for Java to verify the loaded bookmark's cursor.
+      if(waitLoad===id)window.VLFS.registerOverlayFile('/wd-restore-wait.txt',wide(-id+'\n'));
+      for (const type of ['mousemove','mousedown','mouseup']) {
+        const event=new MouseEvent(type,{clientX,clientY,button:0,
+          buttons:type==='mousedown'?1:0,bubbles:true,cancelable:true,view:window});
+        // Only our exact title initialization event belongs to this load.
+        if(type==='mousedown')bootstrapPress=event;
+        try { canvas.dispatchEvent(event); } finally { bootstrapPress=null; }
+      }
+      console.info('KRKR local story initialization',step);
+    },0);
+  }
   window.WDStory = {
     pulse(id) {
       if(action?.id===id)pulse(action,'client');
     },
-    armPointer(id,step,button) {
+    armPointer(id,step,button,x,y,width,height) {
       if(!mounted||fault||!Number.isSafeInteger(id)||id<=0||!Number.isSafeInteger(step)||step<0||
           ![0,1,2].includes(button))return;
+      endRestoreWait();
       startTrace('pointer',id,step);
       pointer={id,step,button:[0,2,1][button],down:false};
-      pointerStage(id,1);
+      const point=[button,step,x,y,width,height];
+      if (point.every(Number.isSafeInteger)&&width>0&&height>0&&x>=0&&y>=0&&x<width&&y<height)
+        window.VLFS.registerOverlayFile('/wd-pointer.txt',wide([id,1,...point].join('\n')+'\n'));
+      else pointerStage(id,1);
     },
     cancelPointer(id) {
       if(pointer?.id===id)pointer=null;
@@ -354,6 +412,7 @@
     },
     user(seq) {
       if (!mounted || fault || !Number.isSafeInteger(seq) || seq<0) return;
+      endRestoreWait();
       observe('input');
       const fs=window.VLFS;
       clearTimeout(inputTimer);
@@ -366,9 +425,27 @@
           !Number.isSafeInteger(jumpStep)||jumpStep<0)return;
       window.VLFS.registerOverlayFile('/wd-sync.txt',wide(id+'\n'+expected+'\n'+jumpStep+'\n'));
     },
-    async checkpoint(id,load,hot=false) {
+    layout(token,page,w,h,width,height,x,y) {
+      const values=[token,page,w,h,width,height,x,y];
+      if (!mounted || fault || !values.every(Number.isSafeInteger) || token<=0 || page<=0 ||
+          w<=0 || h<=0 || w>16384 || h>16384 || width<=0 || width>w || height<=0 || height>h/2 ||
+          x<0 || y<0 || x+width>w+Math.floor(w/64) || y+height>h+Math.floor(h/64)) return;
+      window.VLFS.registerOverlayFile('/wd-layout.txt',wide(values.join('\n')+'\n'));
+    },
+    restoreWait(id,allow) {
+      if (!waitLoad || waitLoad!==id) return;
+      if (!allow || fault || pointer || pressed.size) { endRestoreWait(); return; }
+      if (active) return; // No permission during file transfer or title setup.
+      window.VLFS.registerOverlayFile('/wd-restore-wait.txt',wide(id+'\n'));
+    },
+    async checkpoint(id,load,hot=false,prepare=false,watchWait=false,entry='') {
       if(!mounted||!Number.isSafeInteger(id)||id<=0)return;
+      if(load)heldStop=null;
+      endRestoreWait();
+      if (load && !hot && watchWait && !fault && !pointer && !pressed.size) waitLoad=id;
       active=id;
+      preparing=load&&!hot&&prepare?id:0;
+      prepareStep=0;
       if(load) endOpening();
       try{
         const fs=window.VLFS;
@@ -377,19 +454,26 @@
           if(!r.ok)throw Error('No room bookmark');
           const bytes=expand(new Uint8Array(await r.arrayBuffer()));
           if(id!==active)return;
-          if(hot){
-            this.user(0);
+          if(hot||preparing){
+            clearTimeout(inputTimer);
+            fs.registerOverlayFile('/wd-last-input.txt',wide('0\n'));
+            fs.registerOverlayFile('/wd-user.txt',wide('0\n'));
             fs.registerOverlayFile('/wd-advance.txt',wide('0\n0\n'));
             fs.registerOverlayFile('/wd-choice.txt',wide('0\n-1\n'));
           }
           fs.registerOverlayFile('/wd-room.ksd',bytes);
         }else fs.registerOverlayFile('/wd-room.ksd',new Uint8Array(0));
-        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+(load?(hot?2:1):0)+'\n'));
+        const request=load?(hot?2:preparing?3:1):0;
+        const prior=request===3 && waitLoad===id && /^(?:\d{1,5},){8}[A-Za-z0-9_-]{1,32}$/.test(entry)?entry+'\n':'';
+        fs.registerOverlayFile('/wd-room.txt',wide(id+'\n'+request+'\n'+(waitLoad===id?'1\n':'')+prior));
       }catch(e){console.warn('KRKR checkpoint failed preparing',id,load);reply(id,new Uint8Array(0));}
     },
     finished(bytes) {
-      const [id,code]=utf16.decode(bytes).trim().split(/\s+/).map(Number);
+      const [id,code,...fields]=utf16.decode(bytes).trim().split(/\s+/).map(Number);
       if(!id||id!==active)return;
+      if(code===3){prepareClick(id,fields);return;}
+      if(preparing && waitLoad===id)window.VLFS.registerOverlayFile('/wd-restore-wait.txt',wide('0\n'));
+      preparing=0;
       const fs=window.VLFS;
       try {
         if(code===1)reply(id,archive(fs._entries.get('/wd-room.ksd')?.data));
@@ -428,21 +512,22 @@
       fs.registerOverlayFile('/wd-user.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-hover.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-room.txt',wide('0\n0\n'));
+      fs.registerOverlayFile('/wd-restore-wait.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-sync.txt',wide('0\n0\n'));
       fs.registerOverlayFile('/wd-pointer.txt',wide('0\n0\n'));
       fs.registerOverlayFile('/wd-last-input.txt',wide('0\n'));
       fs.registerOverlayFile('/wd-advance.txt',wide('0\n0\n'));
-      fs.registerOverlayFile('/wd-opening.txt',wide('0\n'));
+      fs.registerOverlayFile('/wd-layout.txt',wide('0\n'));
       mounted=true;
     },
     skipMovie(line,pos,openingOnly=false) {
-      if (!mounted || fault || (openingOnly && !opening) || !movie || movie[0]!==line || movie[1]!==pos) return;
-      // Some KAG titles follow the movie with a click-skippable logo sequence.
-      // Arm only the first music-label wait. Never queue a mouse click on the menu.
+      if (!mounted || fault || !movie || movie.line!==line || movie.pos!==pos) return;
+      // An automatic request is valid only on the stable sample that
+      // authorized it. Explicit, cursor-checked player input is independent.
+      if (openingOnly && (!opening || !movie.ready)) return;
       if (opening) {
-        window.VLFS.registerOverlayFile('/wd-opening.txt',wide('1\n'));
-        clearTimeout(introTimer);
-        introTimer=setTimeout(endOpening,4000);
+        if (pointer || active || skippedOpening===movie.key) return;
+        skippedOpening=movie.key;
       }
       window.wdControl(6,true);
       setTimeout(()=>window.wdControl(6,false),65);
@@ -468,6 +553,11 @@
     write(bytes) {
       if(fault)return;
       const lines=utf16.decode(bytes).replace(/\r/g,'').replace(/\n$/,'').split('\n');
+      if(lines.length===4 && lines[0]==='WDWAIT'){
+        if(waitLoad && Number(lines[1])===waitLoad && /^(wait|wt)$/.test(lines[2]) && lines[3]==='step')
+          console.info('KRKR loaded bookmark wait',waitLoad,lines[2],lines[3]);
+        return;
+      }
       if (lines.length===4&&lines[0]==='WDTRACE') { mark(lines); return; }
       if (lines.length===4&&lines[0]==='WDACT') {
         const [,kind,id,event]=lines;
@@ -477,6 +567,12 @@
       }
       if (lines.length<22) return;
       const [storage,label,line,pos,depth,mode,tag,auto,skip,dialogue,chart,branch,confirm,serial,quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt,...items]=lines;
+      if (waitLoad && Number(loaded)===waitLoad && mode!=='RUN') endRestoreWait();
+      let layout=mode==='WAIT' && items.length===1 && items[0].startsWith('@') ? items.pop().slice(1) : '';
+      if(mode==='STOP' && items.length===1 && items[0].startsWith('@')){
+        const hit=items.pop().slice(1);
+        if(phase==='1' && /^(?:\d{1,5},){8}[A-Za-z0-9_-]{1,32}$/.test(hit))layout=hit;
+      }
       const a=action;
       // Phase 1 only arms a click. A complete sample must be eligible for
       // the client receipt, even when the mouse-up hook was unavailable.
@@ -493,15 +589,26 @@
         else if(mode==='BLOCK')observe('blocked');
       }
       if(opening && mode!=='RUN' && mode!=='INTRO') endOpening();
-      movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? [Number(line),Number(pos)] : null;
+      const openingMark=mode==='RUN' && items.length===1 && items[0]==='@opening';
+      movie=mode==='RUN' && /^(sysmovie|movie|playvideo|wm)$/i.test(tag) ? {
+        line:Number(line),pos:Number(pos),key:[storage,label,line,pos,depth,tag].join('\t'),
+        ready:openingMark && auto==='0' && skip==='0'
+      } : null;
+      if(!movie) skippedOpening='';
+      if(openingMark){
+        items.pop();
+        if(movie) this.skipMovie(movie.line,movie.pos,true);
+      }
       canAdvance=confirm==='1';
       epoch=mode==='CHOICE'?Number(branch):0;
       // Compare the rendered TJS character sequence, never canvas pixels.
       const rev=++revision;
       const submit=hash=>{
         if (rev!==revision||fault) return;
+        const idle=mode==='WAIT' && dialogue!=='' && auto==='0' && skip==='0' && !items.length;
+        const stop=stopTag(mode,tag,idle,idle?[storage,label,line,pos,depth,chart,hash,branch,loaded].join('\t'):'');
         queued=rev;
-        latest={rev,body:[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt].join(':')+'\n'+[storage,label,line,pos,depth,mode,tag,auto,skip,hash,chart,...items].join('\t')};
+        latest={rev,body:[canAdvance?serial:'-1',quickId,quickMode,jumpCaps,probe,loaded,ticket,phase,jumpReceipt,layout].join(':')+'\n'+[storage,label,line,pos,depth,mode,stop,auto,skip,hash,chart,...items].join('\t')};
         deliver();
       };
       // The empty string always has the same SHA-256 digest. RUN and

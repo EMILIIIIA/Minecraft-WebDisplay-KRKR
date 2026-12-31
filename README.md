@@ -12,10 +12,10 @@
 
 ## 安装
 
-**[2.6.3](RELEASE-2.6.3.md) 沿用协议 13。** 内置配套 KRKR 引擎，改进连续跳转、房间书签和引擎工具栏。联机时请将客户端与服务端一起升级。
+**[2.6.6](RELEASE-2.6.6.md) 沿用协议 13。** 内置配套 KRKR 引擎，改进播放器端口冲突处理、房间恢复和弱网同步。联机时请将客户端与服务端一起升级。
 
 1. 使用 Minecraft Java 1.21.1、Java 21 和 NeoForge。验证环境为 NeoForge 21.1.268、Windows x64。
-2. 在 [GitHub Releases](https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.6.3) 下载 `WebDisplay-KRKR-2.6.3.jar`。退出游戏和服务端，移出旧版 WebDisplays、WebDisplay-KRKR 和独立 MCEF。客户端和独立服的 `mods/` 都只放一份同版本 JAR。依赖独立 MCEF 模组 ID 的其他模组可能不兼容。
+2. 在 [GitHub Releases](https://github.com/EMILIIIIA/Minecraft-WebDisplay-KRKR/releases/tag/v2.6.6) 下载 `WebDisplay-KRKR-2.6.6.jar`。退出游戏和服务端，移出旧版 WebDisplays、WebDisplay-KRKR 和独立 MCEF。客户端和独立服的 `mods/` 都只放一份同版本 JAR。依赖独立 MCEF 模组 ID 的其他模组可能不兼容。
 3. 客户端首次启动按需下载浏览器内核。KRKR 引擎随 JAR 提供，进入 Gal 时自动校验并更新本机缓存。见[安装与构建说明](BUILDING.md)。
 
 ## 开始使用

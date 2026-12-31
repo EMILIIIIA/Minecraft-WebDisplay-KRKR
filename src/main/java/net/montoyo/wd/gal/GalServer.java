@@ -186,7 +186,7 @@ public final class GalServer {
                 return;
             }
             if(msg.op()==READY){
-                if(msg.value()>=0&&msg.value()<=2)room.reset(p,msg.value());
+                if(msg.value()>=0&&msg.value()<=2)room.reset(p,msg.value(),DialogueLayout.CAPABILITY.equals(msg.text()));
                 // A client that lost the screen during a chunk refresh may ask for
                 // the face again. Never reset its room position for this request.
                 else if(msg.value()==3 && room.tick>=peer.resendAt && room.data==data
@@ -216,7 +216,8 @@ public final class GalServer {
                 if(msg.data().length>8192||msg.value()<peer.ack||msg.value()>peer.sent)return;
                 try{
                     var state=StoryState.parse(new String(msg.data(),java.nio.charset.StandardCharsets.UTF_8));
-                    int sample=Integer.parseInt(msg.text());
+                    int split=peer.layouts?msg.text().indexOf(':'):-1;
+                    int sample=Integer.parseInt(split<0?msg.text():msg.text().substring(0,split));
                     if(sample<peer.sample||sample>room.serial)return;
                     if(peer.pointer!=null){
                         // A heartbeat may update the operator's view for the next
@@ -226,6 +227,10 @@ public final class GalServer {
                     }
                     if(sample!=peer.sample){peer.sample=sample;peer.changed=room.tick;}
                     peer.report(msg.value(),state,room.tick);
+                    var box=split>=0&&state.idlePage()?DialogueLayout.Sample.parse(msg.text().substring(split+1))
+                            :DialogueLayout.Sample.NONE;
+                    if(!box.equals(peer.box))peer.boxChanged=room.tick;
+                    peer.box=box;
                 }catch(IllegalArgumentException ignored){}
                 return;
             }
@@ -288,12 +293,16 @@ public final class GalServer {
         GalClick pointer;
         int pointerSince,lastClickId;
         GalClick.Result lastClickResult;
-        int sent,ack,changed,heard,delivered,retries,cooldown,resendAt;
+        int sent,ack,changed,heard,delivered,retries,cooldown,resendAt,revision;
         boolean running,present,catching,awaitingIntro,sawIntro;
         int movieRequest=-1,lastHover=-1;
         boolean canHover(){return present&&running&&!catching&&restoring==null&&state!=null;}
         Room.Point restoring,restartAt;
         boolean hot,repairReload;
+        boolean layouts,followingBox,fastLoad,slowRetry;
+        DialogueLayout.Sample box=DialogueLayout.Sample.NONE;
+        int boxChanged;
+        final DialogueLayout.Alignment alignment=new DialogueLayout.Alignment();
         int sample,repairedSeq=-1,nudgedSeq=-1,jumpProbe,branchProbe,retriedJump=-1;
         boolean menuHint;
         int token,started,failures,from,waitForSave;
@@ -305,7 +314,9 @@ public final class GalServer {
         int dispatchAt;
         long enterNanos=System.nanoTime(),activeNanos,loadedNanos;
         void report(int seq,StoryState next,int now){
-            if(ack!=seq||!next.equals(state))changed=now;
+            if(ack!=seq||!next.equals(state)){
+                revision++;changed=now;box=DialogueLayout.Sample.NONE;alignment.reset();
+            }
             if(seq==0&&next.mode()==StoryState.Mode.INTRO)sawIntro=true;
             if(next.idlePage())lastPage=next;
             else if(next.voting()||next.mode()==StoryState.Mode.BLOCK)lastPage=null;
@@ -337,7 +348,9 @@ public final class GalServer {
         private int nextPage,shortcutSeq,shortcutUntil;
         private ServerPlayer shortcutOwner;
         private record Press(int id,ServerPlayer by,int seq,StoryState scene,GalAction action,
-                             GalClick.Source source,boolean local,int expires,ServerPlayer waitFor){}
+                             GalClick.Source source,boolean local,int expires,ServerPlayer waitFor,
+                             NoticePress confirmation){}
+        private record NoticePress(ChoiceSearch request,int queuedAt){}
         private static final int MAX_CLICKS=16, CLICK_TTL=80, TICKS_PER_CLICK=8;
         private final Deque<Press> clicks=new ArrayDeque<>();
         private int clickId;
@@ -372,7 +385,12 @@ public final class GalServer {
                 shortcutOwner=null;
             }
             if(fast!=null){cancelFast();info(p,"已停止快进或自动播放");return;}
-            if(repair!=null||jump!=null)return;
+            if(jump!=null)return;
+            if(repair!=null){
+                if(source==0&&(mode==2||mode==4)&&!repair.deferJump(p,peer,mode))
+                    info(p,"正在校准，请等房间进度一致后再跳转");
+                return;
+            }
             if(holding()||peer.state==null){info(p,"正在同步房间进度，请稍候");return;}
             if(ballot!=null||peer.state.voting()||peer.state.mode()==StoryState.Mode.BLOCK){
                 info(p,"当前为分支，请先完成聊天投票");return;
@@ -388,13 +406,16 @@ public final class GalServer {
                 if(common==null||common.mode()!=StoryState.Mode.WAIT||!RoomBookmark.savable(common)){
                     info(p,"请等所有玩家到达同一段对白后再跳转");return;
                 }
-                discardClicks("jump");
-                jump=new PendingJump(p,mode,common,journal.size(),tick+300,++serial,false);
-                needFresh=true;
-                if(!pointerBusy())jumpReady();
+                beginJump(p,mode,common,tick+JumpWindow.REQUEST_TICKS);
                 return;
             }
             startFast(p,false,mode);
+        }
+        void beginJump(ServerPlayer p,int mode,StoryState common,int expires){
+            discardClicks("jump");
+            jump=new PendingJump(p,mode,common,journal.size(),expires,++serial,false);
+            needFresh=true;
+            if(!pointerBusy())jumpReady();
         }
         Ballot ballot;
         StoryState picked;
@@ -544,6 +565,7 @@ public final class GalServer {
             if(last!=null&&last.seq==journal.size()&&last.mark.state().equals(state)){needFresh=false;return;}
             // A fault requests a fresh save too. Do not capture an intermediate
             // WAIT for a recovering peer before the other clients settle.
+            if(!manualPin&&search!=null&&journal.size()==search.step+1&&dialogSettling(state,false))return;
             if(!manualPin&&!afterPick){
                 boolean protectedLoad=members.values().stream().anyMatch(peer->peer.recoveryFloor>0&&peer.waitForSave>0);
                 if((!needFresh||protectedLoad)&&dialogSettling(state,protectedLoad))return;
@@ -590,11 +612,36 @@ public final class GalServer {
                 needFresh=false;tryAgain=failStreak=0;
                 last=new Point(upload.seq,mark);remember(last);capturedAt=tick;
 
-                com.mojang.logging.LogUtils.getLogger().info("KRKR saved room={} seq={} kind={} bytes={}",
-                        packet.id(),upload.seq,mark.state().mode(),mark.body().length);
+                com.mojang.logging.LogUtils.getLogger().info("KRKR saved room={} seq={} kind={} bytes={} noText={}",
+                        packet.id(),upload.seq,mark.state().mode(),mark.body().length,RoomBookmark.unreportedText(mark.state()));
                 if(!mark.state().voting()&&last.seq==journal.size())afterPick=false;
                 upload=null;writer=null;
             }catch(IOException|IllegalArgumentException bad){saveError();cancelSave();}
+        }
+        // Never derive a layout from an old save or a different line. A
+        // participant using remote geometry cannot become a layout source.
+        DialogueLayout sourceBox(Peer target,int step,StoryState page){
+            if(!page.idlePage()||step!=journal.size())return null;
+            DialogueLayout seen=null;
+            for(var entry:members.entrySet()){
+                Peer other=entry.getValue();
+                if(other==target||other.followingBox||!other.layouts||other.ack!=step||tick-other.boxChanged<4||
+                        other.box.box()==null||!page.equals(other.state)||!other.settled(tick)||!eligible(entry.getKey()))continue;
+                if(seen!=null&&!seen.equals(other.box.box()))return null;
+                seen=other.box.box();
+            }
+            return seen;
+        }
+        void alignBoxes(){
+            for(var entry:members.entrySet()){
+                Peer dst=entry.getValue();
+                if(!dst.followingBox||dst.restoring!=null||dst.box.id()<=0||
+                        !dst.settled(tick)||!dst.state.idlePage())continue;
+                var box=sourceBox(dst,dst.ack,dst.state);
+                if(!dst.alignment.request(dst.box,box,tick,dst.heard))continue;
+                new GalPacket(DIALOGUE_LAYOUT,face.pos,face.side,packet.id(),dst.ack,
+                        dst.box.id()+":"+box.wire(),dst.state.wire()).send(entry.getKey());
+            }
         }
         void restore(ServerPlayer p,Peer peer,Point point){
             restore(p,peer,point,false);
@@ -616,12 +663,24 @@ public final class GalServer {
             }
             peer.hot=hot;
             peer.from=point.seq;peer.restoring=point;peer.token=++serial;peer.started=tick;
-            new GalPacket(hot?HOT_LOAD:LOAD_ROOM,face.pos,face.side,packet.id(),point.seq,""+peer.token,point.mark.state().wire()).send(p);
+            var layout=peer.layouts&&!hot&&!peer.slowRetry?sourceBox(peer,point.seq,point.mark.state()):null;
+            if(layout!=null&&RestoreCheck.needsTitleSetup(point.mark.state(),
+                    journal.stream().limit(point.seq).map(Step::before)))layout=null;
+            peer.fastLoad=layout!=null;
+            if(!hot)peer.followingBox=peer.fastLoad;
+            String header=layout==null?""+peer.token:peer.token+":"+layout.wire();
+            new GalPacket(hot?HOT_LOAD:LOAD_ROOM,face.pos,face.side,packet.id(),point.seq,header,point.mark.state().wire()).send(p);
             point.mark.send(packet,peer.token,m->m.send(p));
         }
         void failed(ServerPlayer p,Peer peer){
             Point target=peer.restoring;
             peer.restoring=null;peer.running=false;
+            if(peer.fastLoad){
+                // Never fall back to an older story just because the box was incompatible.
+                peer.fastLoad=false;peer.slowRetry=true;peer.restartAt=target;
+                packet.with(SYNC,0,"").send(p);
+                return;
+            }
             if(peer.hot){
                 // Retry this exact point once, in a clean VM. Never rewind the healthy clients.
                 peer.hot=false;peer.restartAt=target;peer.repairReload=true;
@@ -656,17 +715,22 @@ public final class GalServer {
                     remember(point);needFresh=true;
                 }
             }
+            peer.followingBox=DialogueLayout.followingAfterLoad(peer.followingBox,peer.hot,peer.fastLoad,msg.text());
             peer.hot=false;peer.repairReload=false;
+            peer.fastLoad=peer.slowRetry=false;
             peer.loadedNanos=System.nanoTime();
             peer.restoring=null;peer.sent=point.seq;
             peer.report(point.seq,point.mark.state(),tick);
         }
-        void reset(ServerPlayer p,int phase){
+        void reset(ServerPlayer p,int phase,boolean layouts){
             if(phase==0&&ballot!=null)ballot.suspend(p);
             release(p);
             if(writer==p)cancelSave();
             var old=members.get(p);
             var peer=new Peer();
+            peer.layouts=layouts&&phase==1;
+            if(peer.layouts)packet.with(DIALOGUE_LAYOUT,-1,DialogueLayout.CAPABILITY).send(p);
+            peer.slowRetry=old.slowRetry;
             peer.present=phase!=0;peer.running=phase==1;peer.changed=tick;peer.retries=old.retries;
             peer.failures=old.failures;
             peer.restartAt=old.restartAt;peer.repairReload=old.repairReload;peer.repairedSeq=old.repairedSeq;
@@ -782,6 +846,7 @@ public final class GalServer {
             });
         }
         void release(ServerPlayer p){
+            if(repair!=null&&repair.group.contains(p))repair.cancelJump();
             if(search!=null&&search.group.contains(p))search=null;
             if(fast!=null&&fast.by==p)cancelFast();
             if(shortcutOwner==p)shortcutOwner=null;
@@ -896,12 +961,31 @@ public final class GalServer {
                 LOG.debug("KRKR stale pointer receipt room={} peer={} step={}",packet.id(),p.getId(),msg.value());
             }
         }
+        boolean settlingNotice(Peer peer,StoryState scene){
+            return GalClick.settlingNotice(scene,tick-peer.changed,search!=null&&search.step==journal.size());
+        }
+        // A delayed report must not turn a common OK button into a
+        // private gesture. Bind the click to the exact live NEXT and its
+        // original players. This never extends the press or search deadline.
+        private GalClick.NoticeScope noticeScope(Press press){
+            var pending=press.confirmation;
+            var before=journal.getLast().before;
+            boolean split=false;
+            for(var p:pending.request.group){
+                var other=members.get(p);
+                boolean fresh=other.heard>pending.queuedAt&&other.ack==press.seq&&other.settled(tick);
+                var scope=GalClick.noticeScope(press.scene,other.state,before,tick-pending.queuedAt,fresh);
+                if(scope==GalClick.NoticeScope.PENDING)return scope;
+                if(scope==GalClick.NoticeScope.LOCAL)split=true;
+            }
+            return split?GalClick.NoticeScope.LOCAL:GalClick.NoticeScope.SHARED;
+        }
         boolean privateMenu(Peer peer,StoryState scene){
             if(scene==null||!scene.overlay())return false;
             if(peer.catching||jump!=null||ballot!=null||repair!=null)return true;
             // Wait through the native fade before assigning a lone notice to
             // this player. A shared press stays queued until all views match.
-            if(scene.notice()&&tick-peer.changed<8)return false;
+            if(settlingNotice(peer,scene))return false;
             return !pointerBusy()&&participants().stream().anyMatch(p->!scene.equals(members.get(p).state));
         }
         boolean operator(ServerPlayer p,Peer peer){
@@ -911,13 +995,16 @@ public final class GalServer {
         }
         void enqueueClick(ServerPlayer p,int seq,GalAction action,GalClick.Source source,StoryState scene){
             Peer peer=members.get(p);
-            boolean local=peer!=null&&privateMenu(peer,scene);
+            NoticePress confirmation=peer!=null&&!peer.catching&&scene!=null&&scene.notice()&&action.arg()==0
+                    &&search!=null&&search.step==seq&&seq==journal.size()&&search.group.contains(p)
+                    &&jump==null&&ballot==null&&repair==null?new NoticePress(search,tick):null;
+            boolean local=confirmation==null&&peer!=null&&privateMenu(peer,scene);
             // On a stable page the last click of a full burst may wait for
             // fifteen rounds of KAG polls and peer receipts. Never renew its
             // deadline on retry or extend a transient / private gesture.
             int ttl=scene!=null&&scene.stable()&&!local
                     ?Math.max(CLICK_TTL,(clicks.size()+1)*TICKS_PER_CLICK):CLICK_TTL;
-            Press press=new Press(++clickId,p,seq,scene,action,source,local,tick+ttl,null);
+            Press press=new Press(++clickId,p,seq,scene,action,source,local,tick+ttl,null,confirmation);
             if(!operator(p,peer)||!action.valid()||scene==null||!scene.clickable()
                     ||seq<peer.ack||seq>peer.sent||peer.catching&&!local){
                 trace(press,"unavailable");return;
@@ -948,7 +1035,7 @@ public final class GalServer {
                 Press next=clicks.removeFirst();
                 if(keep==null&&next.by!=late&&!next.local&&next.waitFor==null
                         &&page.equals(next.scene)&&operator(next.by,members.get(next.by))){
-                    keep=new Press(next.id,next.by,journal.size(),page,next.action,next.source,false,graceUntil,late);
+                    keep=new Press(next.id,next.by,journal.size(),page,next.action,next.source,false,graceUntil,late,null);
                     trace(keep,"await_return");
                 }else trace(next,"menu_recovery");
             }
@@ -978,7 +1065,18 @@ public final class GalServer {
                 if(!peer.state.acceptsClickFrom(press.scene)){
                     clicks.removeFirst();trace(press,"view_changed");continue;
                 }
-                boolean local=privateMenu(peer,peer.state);
+                boolean local;
+                if(press.confirmation!=null){
+                    var request=press.confirmation.request;
+                    if(request!=search||tick>=request.expires||press.seq!=journal.size()||peer.ack!=press.seq
+                            ||peer.catching||repair!=null||ballot!=null||jump!=null||fast!=null
+                            ||!request.group.equals(participants())||!operator(request.by,members.get(request.by))){
+                        clicks.removeFirst();trace(press,"notice_changed");continue;
+                    }
+                    var scope=noticeScope(press);
+                    if(scope==GalClick.NoticeScope.PENDING)return;
+                    local=scope==GalClick.NoticeScope.LOCAL;
+                }else local=privateMenu(peer,peer.state);
                 if(press.local&&!local||peer.catching&&!local||fast!=null||
                         !local&&(repair!=null||jump!=null||ballot!=null)){
                     clicks.removeFirst();trace(press,"scope_changed");continue;
@@ -1082,6 +1180,7 @@ public final class GalServer {
             }
             checkHeartbeats();
             electReference();
+            alignBoxes();
             if(fast!=null&&(!ScreenSpace.near(fast.by,face.pos,64)||(fast.remote&&!fast.by.getMainHandItem().is(ItemRegistry.GAL_REMOTE.get()))
                     ||!face.near(fast.by)||(data.rightsFor(fast.by)&ScreenRights.INTERACT)==0
                     ||(!toChoice&&tick-fast.when>20*300)))cancelFast();
@@ -1148,11 +1247,14 @@ public final class GalServer {
             // A rapid-load confirmation can expose the right text under an
             // intermediate tag. Do this before sending the first probe; its
             // reply also updates peer.changed. Never retarget a different page.
-            if(ROTATE_PLAYERS&&refresh==null&&jump.sample!=checkedDialogProbe&&!jump.resumed&&!journal.isEmpty()&&
-                    members.size()>1&&members.values().stream().anyMatch(x->x.liveJumps.due(tick))&&
+            if(refresh==null&&jump.sample!=checkedDialogProbe&&!jump.resumed&&!journal.isEmpty()&&
                     RoomBookmark.dialogQuietTicks(journal.getLast().before,jump.before)>0){
+                // Even without a renderer restart, probe only after the
+                // confirmation has settled on every active participant.
+                boolean rotating=ROTATE_PLAYERS&&members.size()>1&&
+                        members.values().stream().anyMatch(x->x.liveJumps.due(tick));
                 StoryState settled=agreed();
-                if(settled==null||dialogSettling(settled,true))return false;
+                if(settled==null||dialogSettling(settled,rotating))return false;
                 if(!jump.before.equals(settled)){
                     if(!JumpWindow.sameTextPage(jump.before,settled))return false;
                     jump=new PendingJump(jump.by,jump.mode,settled,jump.seq,jump.expires,++serial,false);
@@ -1196,6 +1298,10 @@ public final class GalServer {
             var page=agreed();
             if(page==null||page.mode()==StoryState.Mode.PAUSE)return;
             if(journal.size()==request.step&&page.equals(journal.getLast().before))return;
+            // A unanimous WAIT can be a brief blank during a notice fade.
+            // Preserve the original single-use intent while it settles. Do
+            // not pin or probe that page, or reset the group's deadline.
+            if(journal.size()==request.step+1&&dialogSettling(page,false))return;
             search=null;
             if(ballot!=null||journal.size()!=request.step+1||!page.idlePage()||!clicks.isEmpty())return;
             Step start=journal.get(request.step-1),close=journal.getLast();
@@ -1205,7 +1311,7 @@ public final class GalServer {
                 var peer=members.get(p);
                 if(peer.lastClickId!=close.clickId||peer.lastClickResult==GalClick.Result.GUARDED)return;
             }
-            jump=new PendingJump(request.by,2,page,journal.size(),tick+300,++serial,true);
+            jump=new PendingJump(request.by,2,page,journal.size(),tick+JumpWindow.REQUEST_TICKS,++serial,true);
             needFresh=true;
             LOG.info("KRKR choice resume room={} step={} after={}",packet.id(),journal.size(),request.step);
         }
@@ -1284,7 +1390,9 @@ public final class GalServer {
                 for(var p:members.keySet()){
                     Peer peer=members.get(p);
                     if(!peer.present||!peer.running||peer.state==null||!peer.state.overlay()||peer.menuHint)continue;
-                    if(!peer.state.clickable()||tick-peer.changed<10)continue;
+                    if(!peer.state.clickable()||tick-peer.changed<10||settlingNotice(peer,peer.state))continue;
+                    if(peer.state.notice()&&clicks.stream().anyMatch(click->click.confirmation!=null
+                            &&click.confirmation.request==search&&click.scene.equals(peer.state)))continue;
                     if(hint||!splitMenu&&(jump!=null||ballot!=null)){
                         peer.menuHint=true;
                         if(peer.state.notice()){
@@ -1709,6 +1817,49 @@ public final class GalServer {
         // timer, not by replaying a cached Java heartbeat.
         final class Repair {
             final int seq=journal.size();
+            // A click can race the last reply to an automatic read-only
+            // calibration. Keep one direct menu request on that probe only.
+            private record Deferred(ServerPlayer by,JumpWindow.Intent intent){}
+            private Deferred deferred;
+            private boolean observing(ServerPlayer p,Peer peer){
+                return repair==this&&follower==null&&!menuReturn()&&!blocked&&target==null&&rounds==0
+                        &&captureToken==0&&tick<=deadline&&seq==journal.size()&&group.contains(p)
+                        &&group.equals(participants())&&operator(p,peer)&&!peer.catching
+                        &&peer.ack==seq&&peer.sent==seq&&jump==null&&fast==null&&search==null
+                        &&ballot==null&&!afterPick&&resumePick==0&&!holding()&&held.isEmpty()
+                        &&clicks.isEmpty()&&!pointerBusy();
+            }
+            boolean deferJump(ServerPlayer p,Peer peer,int mode){
+                if(deferred!=null||!observing(p,peer))return false;
+                var intent=JumpWindow.Intent.create(mode,peer.state,peer.revision,tick);
+                if(intent==null)return false;
+                deferred=new Deferred(p,intent);
+                LOG.info("KRKR calibration jump step={} outcome=waiting",seq);
+                return true;
+            }
+            void cancelJump(){
+                if(deferred==null)return;
+                var p=deferred.by;
+                deferred=null;
+                LOG.info("KRKR calibration jump step={} outcome=cancelled",seq);
+                if(members.containsKey(p)&&face.near(p))info(p,"校准状态已改变，已取消本次跳转");
+            }
+            private void aligned(StoryState common){
+                var pending=deferred;
+                if(pending!=null){
+                    var peer=members.get(pending.by);
+                    if(observing(pending.by,peer)&&pending.intent.matches(common,peer.revision,tick)){
+                        deferred=null;
+                        end(true);
+                        // New group probe and original deadline. Calibration
+                        // samples cannot authorize an engine jump by themselves.
+                        LOG.info("KRKR calibration jump step={} outcome=recheck",seq);
+                        beginJump(pending.by,pending.intent.mode(),common,pending.intent.expires());
+                        return;
+                    }
+                }
+                end(true);
+            }
             final Set<ServerPlayer> group=participants();
             final ServerPlayer follower;
             final StoryState menuPage;
@@ -1729,6 +1880,7 @@ public final class GalServer {
                 }
             }
             void end(boolean success){
+                cancelJump();
                 if(upload!=null&&upload.serial==captureToken){upload=null;writer=null;}
                 for(var p:group)if(members.containsKey(p)&&face.near(p))
                     progress(p,success?100:0,success?"剧情进度已对齐":"");
@@ -1738,6 +1890,7 @@ public final class GalServer {
                 repair=null;
             }
             void pause(String reason){
+                cancelJump();
                 if(blocked)return;
                 if(menuReturn()){
                     end(false);
@@ -1814,7 +1967,10 @@ public final class GalServer {
                 if(blocked){if(ready()&&agreed()!=null)end(true);return;}
                 if(tick>deadline){pause(captureToken!=0?"校准书签写入超时":"引擎未确认校准请求");return;}
                 if(!ready())return;
-                if(agreed()!=null){end(true);return;}
+                var common=agreed();
+                if(common!=null){aligned(common);return;}
+                // Never carry input across a real correction or a reload.
+                cancelJump();
                 if(!compatible()){pause("路线、选项或等待状态不同，已保护当前进度");return;}
                 if(captureToken!=0){
                     if(upload==null||writer!=source)pause("无法取得基准书签");

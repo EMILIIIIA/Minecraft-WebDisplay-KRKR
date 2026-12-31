@@ -17,7 +17,7 @@ public record GalPacket(Op op, BlockPos pos, BlockSide face, long id, int value,
         CHUNK, ACK, CANCEL, COMPLETE, ENTER, LEAVE, READY, STATE, INPUT, APPLY, KEY, SYNC,
         CAPTURE_ROOM, LOAD_ROOM, ROOM_PART, ROOM_OK, ROOM_FAIL, CAUGHT_UP, FAULT, HISTORY, ROLLBACK, PIN, SKIP_MOVIE, QUICK,
         PROBE, ALIGN_PAGE, HOT_LOAD, REFERENCE, CHANGE_REFERENCE, FOLLOW, CALIBRATION, MENU_INPUT, RETRY_JUMP,
-        POINTER, POINTER_ACK, POINTER_SKIP
+        POINTER, POINTER_ACK, POINTER_SKIP, DIALOGUE_LAYOUT
     }
     public static final int LIMIT=24*1024;
     public static final Type<GalPacket> TYPE=new Type<>(ResourceLocation.fromNamespaceAndPath("webdisplays","gal"));

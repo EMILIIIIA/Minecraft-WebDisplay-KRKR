@@ -13,8 +13,8 @@ import static java.nio.file.StandardCopyOption.*;
 
 /** Use only the engine built for this JAR's JS glue. No third-party download at game startup. */
 final class GalRuntime {
-    static final int SIZE = 22_682_617;
-    static final String SHA = "60327d984d37f8b07b242830a71566fffcbeb895ff98c3d2fa466ff9232a3b6e";
+    static final int SIZE = 22_697_815;
+    static final String SHA = "77e83e545b9a639bef7fc28ab7c431c72f321f639e33627600f547b7e57227ca";
     enum Phase { INSTALL, VERIFY, DONE, FAILED }
     record Progress(Phase phase, int bytes) {}
     static final class Task {
@@ -52,6 +52,11 @@ final class GalRuntime {
         Path engine=cacheFile(library), dir=engine.getParent();
         Files.createDirectories(dir);
         if (!Files.isDirectory(dir, NOFOLLOW_LINKS)) throw new IOException("KRKR 缓存目录不可用");
+        if (!System.getProperty("wdtest.wasmInput","").isBlank()) {
+            Path input=GalLibrary.pinnedInput(engine,"wdtest.wasmInput");
+            if(!verified(input))throw new IOException("链接的引擎与模组不匹配");
+            return input;
+        }
         if (verified(engine)) return engine;
         if (Files.exists(engine,NOFOLLOW_LINKS) && !Files.isRegularFile(engine,NOFOLLOW_LINKS))
             throw new IOException("引擎缓存路径不是常规文件");

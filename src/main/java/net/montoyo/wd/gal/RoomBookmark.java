@@ -63,11 +63,24 @@ record RoomBookmark(StoryState state,byte[] body) {
         catch(CharacterCodingException bad){throw new IllegalArgumentException("书签正文编码无效",bad);}
     }
     private static final String EMPTY_DIALOGUE=hash(new byte[0]);
+    // WAIT is valid even if a custom renderer exposes no redraw commands.
+    // Never treat two empty digests as positive evidence of equal text.
+    static boolean unreportedText(StoryState state){
+        return state.idlePage()&&EMPTY_DIALOGUE.equals(state.dialogue());
+    }
+    static boolean textPage(StoryState state){
+        return state.idlePage()&&state.tag().equals("p")&&!EMPTY_DIALOGUE.equals(state.dialogue());
+    }
     // The player hashes the current rendered text, including an empty page.
     // Keep genuinely blank waits eligible after a bounded quiet period.
     static int dialogQuietTicks(StoryState before,StoryState current){
-        if(before==null || !before.menu() || !"wd-dialog".equals(before.tag()) || !current.idlePage())return 0;
-        return EMPTY_DIALOGUE.equals(current.dialogue())?100:12;
+        if(before==null || current==null || !current.idlePage())return 0;
+        // Closing a single-button notice may reveal a timed blank at the
+        // same cursor before the real page. Treat it like a blank after a
+        // dialog. A captioned wait does not need this extra notice delay.
+        if(before.notice())return unreportedText(current)?100:0;
+        if(!before.menu() || !"wd-dialog".equals(before.tag()))return 0;
+        return unreportedText(current)?100:12;
     }
     static boolean savable(StoryState s){
         return (s.voting()||s.mode()==StoryState.Mode.WAIT)&&s.auto()==0&&s.skip()==0;

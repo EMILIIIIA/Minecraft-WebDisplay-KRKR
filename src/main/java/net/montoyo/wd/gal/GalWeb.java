@@ -49,35 +49,64 @@ final class GalWeb implements AutoCloseable {
     void stage(int token,byte[] data){download=new Download(token,data);}
     void clear(){download=null;}
     final String url;
+    final int busyPort,port;
     private volatile boolean opened, readArchive;
     boolean opened(){return opened;}
     String launchStage(){return readArchive?"archive":opened?"player":"browser";}
 
-    GalWeb(GalLibrary.Game game,Path engine,UUID namespace,int volume,Consumer<String> state,java.util.function.BiConsumer<Integer,byte[]> checkpoint) throws IOException{
+    GalWeb(Path root,GalLibrary.Game game,Path engine,UUID namespace,int volume,Consumer<String> state,java.util.function.BiConsumer<Integer,byte[]> checkpoint) throws IOException{
         this.game=game;this.engine=engine;this.state=state;this.namespace=namespace;this.checkpoint=checkpoint;
-        if(server==null)start();
-        views.put(key,this);
-        url="http://"+authority+"/"+key+"/"+"index.html?game=game.zip&entry=data.xp3&loadMode=lazy&fps=30&wdVolume="+Math.clamp(volume,0,100);
+        synchronized(GalWeb.class){
+            busyPort=server==null?start(root):0;
+            port=server.getAddress().getPort();
+            url="http://"+authority+"/"+key+"/"+"index.html?game=game.zip&entry=data.xp3&loadMode=lazy&fps=30&wdVolume="+Math.clamp(volume,0,100);
+            views.put(key,this);
+        }
     }
-    private static void start() throws IOException{
-        // Persist the origin across sessions so that the game's IndexedDB saves survive a restart.
-        Path portFile=GalLibrary.root().resolve(".port");
+    @FunctionalInterface
+    interface Binder { HttpServer open(int port) throws IOException; }
+
+    static HttpServer bind(int preferred,Binder binder) throws IOException{
+        try{return binder.open(preferred);}
+        catch(BindException conflict){
+            if(preferred==0)throw conflict;
+            // Bind directly, never probe and release a port before using it.
+            try{return binder.open(0);}
+            catch(IOException failure){
+                if(failure!=conflict)failure.addSuppressed(conflict);
+                throw failure;
+            }
+        }
+    }
+    private static int start(Path root) throws IOException{
+        Path portFile=root.resolve(".port");
         int port=0;
         if(Files.isRegularFile(portFile,LinkOption.NOFOLLOW_LINKS)&&Files.size(portFile)<7)
             try{port=Integer.parseInt(Files.readString(portFile).strip());}catch(NumberFormatException ignored){}
         if(port<1024||port>65535)port=0;
-        var srv=HttpServer.create(new InetSocketAddress("127.0.0.1",port),32);
+        var srv=bind(port,p->HttpServer.create(new InetSocketAddress("127.0.0.1",p),32));
         try{
-            port=srv.getAddress().getPort();
-            Path tmp=Files.createTempFile(GalLibrary.root(),".port-",".tmp");
-            Files.writeString(tmp,Integer.toString(port));
-            Files.move(tmp,portFile,StandardCopyOption.REPLACE_EXISTING);
-            authority="127.0.0.1:"+port;
+            int actual=srv.getAddress().getPort();
+            // IndexedDB and OPFS belong to the original origin. Never replace
+            // a valid preference with a temporary port after a collision.
+            if(port==0){
+                Path tmp=Files.createTempFile(root,".port-",".tmp");
+                try{
+                    Files.writeString(tmp,Integer.toString(actual));
+                    Files.move(tmp,portFile,StandardCopyOption.REPLACE_EXISTING);
+                }finally{Files.deleteIfExists(tmp);}
+            }
+            authority="127.0.0.1:"+actual;
             workers=Executors.newFixedThreadPool(6,r->{Thread t=new Thread(r,"WebDisplay-KRKR local");t.setDaemon(true);return t;});
             srv.setExecutor(workers);
             srv.createContext("/",GalWeb::serve);
             srv.start();server=srv;
-        }catch(IOException|RuntimeException ex){srv.stop(0);throw ex;}
+            return port==actual?0:port;
+        }catch(IOException|RuntimeException ex){
+            srv.stop(0);
+            if(workers!=null){workers.shutdownNow();workers=null;}
+            throw ex;
+        }
     }
     private static void serve(HttpExchange exchange) throws IOException{
         try(exchange){
@@ -115,8 +144,8 @@ final class GalWeb implements AutoCloseable {
                 exchange.sendResponseHeaders(404,-1);return;
             }
             if(file.equals("state")&&method.equals("POST")&&("http://"+authority).equals(req.getFirst("Origin"))){
-                byte[] data=exchange.getRequestBody().readNBytes(8289);
-                if(data.length>0&&data.length<=8288)view.samples.publish(req.getFirst("X-WD-Revision"),
+                byte[] data=exchange.getRequestBody().readNBytes(8353);
+                if(data.length>0&&data.length<=8352)view.samples.publish(req.getFirst("X-WD-Revision"),
                         new String(data,StandardCharsets.UTF_8),view.state);
                 exchange.sendResponseHeaders(204,-1);return;
             }
@@ -179,7 +208,7 @@ final class GalWeb implements AutoCloseable {
         }
     }
     @Override public void close(){views.remove(key);}
-    static void shutdown(){
+    static synchronized void shutdown(){
         views.clear();
         if(server!=null){server.stop(0);server=null;workers.shutdownNow();workers=null;}
     }

@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.141'
 }
 group = 'net.montoyo.wd'
-version = '2.6.3'
+version = '2.6.6'
 base.archivesName = 'WebDisplay-KRKR'
 java.toolchain.languageVersion = JavaLanguageVersion.of(21)
 neoForge {
@@ -29,10 +29,13 @@ tasks.withType(AbstractArchiveTask).configureEach {
     reproducibleFileOrder = true
 }
 // Package the player and its matching JS/UI together, including on offline installs.
-def engineFile = file(providers.gradleProperty('krkrEngine').getOrElse('libs/index.wasm'))
+// A versioned local link lets a research build coexist with the original engine.
+def localEngine = file("libs/${project.version}/index.wasm")
+def engineFile = file(providers.gradleProperty('krkrEngine').getOrElse(
+        localEngine.isFile() ? localEngine.absolutePath : 'libs/index.wasm'))
 def playerFiles = [
-    (engineFile): '60327d984d37f8b07b242830a71566fffcbeb895ff98c3d2fa466ff9232a3b6e',
-    (file('src/main/resources/krkr/index.js')): 'd1cbd7b7ed4e7ed67824d96b0094058339f5b28b60510c53385c7c1efdd291b1',
+    (engineFile): '77e83e545b9a639bef7fc28ab7c431c72f321f639e33627600f547b7e57227ca',
+    (file('src/main/resources/krkr/index.js')): '06b1bf75512cec6063001d1872723ea03b977215071eb5c85ce2c08e3f110600',
     (file('src/main/resources/krkr/assets.zip')): '409265dc59ceb1da717f73e38629a821c44c1d8b1ef5c6cf46ae01e12e9787ea'
 ]
 sourceSets.main.resources.exclude('krkr/index.wasm')
@@ -90,7 +93,18 @@ tasks.register('checkRoomBookmarks', JavaExec) {
 }
 tasks.named('check') { dependsOn 'checkRoomBookmarks' }
 
+tasks.register('checkGalPort', JavaExec) {
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.output + sourceSets.main.output
+    mainClass = 'net.montoyo.wd.gal.GalWebPortChecks'
+    if (providers.gradleProperty('checkLoopback').getOrElse('false').toBoolean()) args '--loopback'
+}
+tasks.named('check') { dependsOn 'checkGalPort' }
+
 tasks.register('checkGalLibrary', JavaExec) {
+    systemProperty 'wdtest.checkLinks', providers.gradleProperty('checkLinks').getOrElse('false')
+    if (providers.gradleProperty('checkLinks').getOrElse('false').toBoolean())
+        systemProperty 'wdtest.engineSource', engineFile.absolutePath
     dependsOn 'testClasses'
     classpath = sourceSets.test.output + sourceSets.main.output
     mainClass = 'net.montoyo.wd.gal.GalLibraryChecks'

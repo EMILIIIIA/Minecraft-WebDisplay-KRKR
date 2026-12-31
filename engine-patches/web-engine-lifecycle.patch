@@ -1,0 +1,1447 @@
+diff --git a/cpp/core/base/EventIntf.cpp b/cpp/core/base/EventIntf.cpp
+--- a/cpp/core/base/EventIntf.cpp
++++ b/cpp/core/base/EventIntf.cpp
+@@ -538,16 +538,16 @@
+         TVP_CATCH_AND_SHOW_SCRIPT_EXCEPTION(TJS_W("idle event"));
+ 
+         // process continuous events
++#ifdef __EMSCRIPTEN__
++        // A worker can request another frame during dispatch.
++        if(TVPProcessContinuousHandlerEventFlag.exchange(false)) {
++#else
+         if(TVPProcessContinuousHandlerEventFlag) {
++            TVPProcessContinuousHandlerEventFlag = false;
++#endif
+ #if TVP_HAS_WCHAIN_CONTINUOUS_EVENT_TRACE
+             TVPTraceContinuousPumpPoint("event.deliverAll.continuous-flag");
+ #endif
+-            TVPProcessContinuousHandlerEventFlag = false; // processed
+-            // XXX: strictly saying, we need something like
+-            // InterlockedExchange to look/set this flag, because
+-            // TVPProcessContinuousHandlerEventFlag may be accessed by
+-            // another thread. But I have no dought about that no one
+-            // does care of missing one event in rare race condition.
+ 
+             TVPDeliverContinuousEvent();
+         }
+@@ -766,7 +766,11 @@
+ //---------------------------------------------------------------------------
+ // Continuous Event Delivering related
+ //---------------------------------------------------------------------------
++#ifdef __EMSCRIPTEN__
++std::atomic<bool> TVPProcessContinuousHandlerEventFlag{false};
++#else
+ bool TVPProcessContinuousHandlerEventFlag = false;
++#endif
+ // The first vector is a non-owning raw-pointer registry.  Removal writes null
+ // tombstones; delivery performs the eventual erase.  The closure vector owns
+ // exactly the references acquired by TVPAddContinuousHandler and releases them
+diff --git a/cpp/core/base/EventIntf.h b/cpp/core/base/EventIntf.h
+--- a/cpp/core/base/EventIntf.h
++++ b/cpp/core/base/EventIntf.h
+@@ -269,7 +269,12 @@
+ extern void TVPRemoveContinuousHandler(tTJSVariantClosure clo);
+ // remove callback function added by TVPAddIdleHandler
+ 
++#ifdef __EMSCRIPTEN__
++#include <atomic>
++extern std::atomic<bool> TVPProcessContinuousHandlerEventFlag;
++#else
+ extern bool TVPProcessContinuousHandlerEventFlag;
++#endif
+ //---------------------------------------------------------------------------
+ 
+ /*[*/
+diff --git a/cpp/core/base/impl/NativeEventQueue.cpp b/cpp/core/base/impl/NativeEventQueue.cpp
+--- a/cpp/core/base/impl/NativeEventQueue.cpp
++++ b/cpp/core/base/impl/NativeEventQueue.cpp
+@@ -2,12 +2,38 @@
+ #include "NativeEventQueue.h"
+ #include "Application.h"
+ 
++void NativeEventQueueImplement::Allocate() {
++    std::lock_guard<std::mutex> lock(pendingMutex);
++    accepting = true;
++}
++
++void NativeEventQueueImplement::Deallocate() {
++    std::lock_guard<std::mutex> lock(pendingMutex);
++    accepting = false;
++    pendingTypes.clear();
++}
++
+ void NativeEventQueueImplement::PostEvent(const NativeEvent &ev) {
++    std::lock_guard<std::mutex> lock(pendingMutex);
++    if(!accepting)
++        return;
++    auto &slot = pendingTypes[ev.Message];
++    if(!slot)
++        slot = std::make_shared<int>(0);
++    std::weak_ptr<int> valid = slot;
+     Application->PostUserMessage(
+-        [this, ev]() { Dispatch(*const_cast<NativeEvent *>(&ev)); }, this);
++        [this, event = ev, valid]() mutable {
++            if(!valid.expired())
++                Dispatch(event);
++        }, this, static_cast<int>(ev.Message));
+ }
+ 
+ void NativeEventQueueImplement::Clear(int msg) {
++    std::lock_guard<std::mutex> lock(pendingMutex);
++    if(msg)
++        pendingTypes.erase(static_cast<unsigned int>(msg));
++    else
++        pendingTypes.clear();
+     Application->FilterUserMessage(
+         [this, msg](
+             std::vector<std::tuple<void *, int, tTVPApplication::tMsg>> &lst) {
+diff --git a/cpp/core/base/impl/NativeEventQueue.h b/cpp/core/base/impl/NativeEventQueue.h
+--- a/cpp/core/base/impl/NativeEventQueue.h
++++ b/cpp/core/base/impl/NativeEventQueue.h
+@@ -1,6 +1,9 @@
+ 
+ #ifndef __NATIVE_EVENT_QUEUE_H__
+ #define __NATIVE_EVENT_QUEUE_H__
++#include <map>
++#include <memory>
++#include <mutex>
+ 
+ // 呼び出されるハンドラがシングルスレッドで動作するイベントキュー
+ 
+@@ -41,6 +44,13 @@
+     //	HWND window_handle_;
+     //	WNDCLASSEX	wc_;
+ 
++    // Producers enqueue from workers. Dispatch, Clear and owner teardown
++    // run on the same application thread. A new message of the same type
++    // after Clear must not reactivate callbacks in an already swapped batch.
++    std::mutex pendingMutex;
++    std::map<unsigned int, std::shared_ptr<int>> pendingTypes;
++    bool accepting = true;
++
+     int CreateUtilWindow();
+     //	static LRESULT WINAPI WndProc( HWND hWnd, UINT msg, WPARAM
+     // wParam,
+@@ -53,10 +63,10 @@
+     void HandlerDefault(NativeEvent &event) {}
+ 
+     // Queue の生成
+-    void Allocate() {}
++    void Allocate();
+ 
+     // Queue の削除
+-    void Deallocate() {}
++    void Deallocate();
+ 
+     void PostEvent(const NativeEvent &event);
+ 
+diff --git a/cpp/core/utils/TickCount.cpp b/cpp/core/utils/TickCount.cpp
+--- a/cpp/core/utils/TickCount.cpp
++++ b/cpp/core/utils/TickCount.cpp
+@@ -26,7 +26,7 @@
+ //---------------------------------------------------------------------------
+ 
+ //---------------------------------------------------------------------------
+-static DWORD TVPCheckTickOverflow() {
++static tjs_uint64 TVPCheckTickOverflow() {
+     DWORD curtick;
+     { // thread-protected
+         tTJSCriticalSectionHolder holder(TVPTickWatchCS);
+@@ -37,8 +37,10 @@
+         // （见 cpp/core/environ/web/Platform.cpp），两时钟域相差 ±数 ms，
+         // 跨线程交错调用会观察到毫秒级回退；仅当回退幅度达 2^31 才判定为
+         // 真 32bit 溢出，避免把时钟域偏差当成 wrap（bias 误加 49.7 天）。
+-        if(curtick < TVPWatchLastTick &&
+-           (TVPWatchLastTick - curtick) > 0x80000000UL) {
++        // Reject stale cross-thread samples on either side of a wrap.
++        if(static_cast<DWORD>(curtick - TVPWatchLastTick) > 0x80000000UL)
++            return TVPTickCountBias + TVPWatchLastTick;
++        if(curtick < TVPWatchLastTick) {
+ #else
+         if(curtick < TVPWatchLastTick) {
+ #endif
+@@ -46,8 +48,8 @@
+             TVPTickCountBias += 0x100000000L; // add 1<<32
+         }
+         TVPWatchLastTick = curtick;
++        return TVPTickCountBias + curtick;
+     } // end-of-thread-protected
+-    return curtick;
+ }
+ //---------------------------------------------------------------------------
+ 
+@@ -97,9 +99,17 @@
+ 
+ //---------------------------------------------------------------------------
+ static void TVPWatchThreadInit() {
++#ifdef __EMSCRIPTEN__
++    static const bool started = [] {
++        TVPWatchThread = new tTVPWatchThread();
++        return true;
++    }();
++    (void)started;
++#else
+     if(!TVPWatchThread) {
+         TVPWatchThread = new tTVPWatchThread();
+     }
++#endif
+ }
+ 
+ //---------------------------------------------------------------------------
+@@ -121,9 +131,7 @@
+ tjs_uint64 TVPGetTickCount() {
+     TVPWatchThreadInit();
+ 
+-    DWORD curtick = TVPCheckTickOverflow();
+-
+-    return curtick + TVPTickCountBias;
++    return TVPCheckTickOverflow();
+ }
+ //---------------------------------------------------------------------------
+ 
+@@ -138,14 +146,8 @@
+ // timer left to undo. Retain elapsed time so later ticks never go back.
+ static std::atomic<tjs_uint64> TVPPresentationOffset{0};
+ 
+-tjs_uint64 TVPGetPresentationTick(bool *stepped) {
+-    const auto offset = TVPPresentationOffset.load(std::memory_order_relaxed);
+-    if(stepped) {
+-        static thread_local tjs_uint64 previous = 0;
+-        *stepped = previous != offset;
+-        previous = offset;
+-    }
+-    return TVPGetTickCount() + offset;
++tjs_uint64 TVPGetPresentationTick() {
++    return TVPGetTickCount() + TVPPresentationOffset.load(std::memory_order_relaxed);
+ }
+ 
+ bool TVPStepPresentation() {
+diff --git a/cpp/core/utils/TickCount.h b/cpp/core/utils/TickCount.h
+--- a/cpp/core/utils/TickCount.h
++++ b/cpp/core/utils/TickCount.h
+@@ -16,15 +16,13 @@
+ //---------------------------------------------------------------------------
+ TJS_EXP_FUNC_DEF(tjs_uint64, TVPGetTickCount, ());
+ 
+-// Playback time for script timers, continuous effects and visual transitions.
++// Presentation time is used by script clock reads and visual effects only.
++// Timer scheduling, audio and monotonic deadlines stay on TVPGetTickCount().
+ #ifdef __EMSCRIPTEN__
+-tjs_uint64 TVPGetPresentationTick(bool *stepped = nullptr);
++tjs_uint64 TVPGetPresentationTick();
+ bool TVPStepPresentation();
+ #else
+-inline tjs_uint64 TVPGetPresentationTick(bool *stepped = nullptr) {
+-    if(stepped) *stepped = false;
+-    return TVPGetTickCount();
+-}
++inline tjs_uint64 TVPGetPresentationTick() { return TVPGetTickCount(); }
+ #endif
+ 
+ extern tjs_uint32 TVPGetRoughTickCount32();
+diff --git a/cpp/core/utils/win32/ThreadImpl.cpp b/cpp/core/utils/win32/ThreadImpl.cpp
+--- a/cpp/core/utils/win32/ThreadImpl.cpp
++++ b/cpp/core/utils/win32/ThreadImpl.cpp
+@@ -38,12 +38,19 @@
+     Terminated = false;
+     Suspended = suspended;
+ 
++#ifdef __EMSCRIPTEN__
++    // Retain a joinable handle. A suspended instance may be discarded before
++    // its first Resume(), in which case there is no worker to wake or join.
++    if(!suspended)
++        StartOwnedWorker();
++#else
+     try {
+         Handle = std::thread([this] { StartProc(this); });
+         Handle.detach();
+     } catch(const std::system_error &) {
+         TVPThrowInternalError;
+     }
++#endif
+ }
+ 
+ //---------------------------------------------------------------------------
+@@ -64,11 +71,16 @@
+ //---------------------------------------------------------------------------
+ void *tTVPThread::StartProc(void *arg) {
+     auto *_this = (tTVPThread *)arg;
++#ifdef __EMSCRIPTEN__
++    if(!_this->GetTerminated())
++        _this->Execute();
++#else
+     if(_this->Suspended) {
+         std::unique_lock lk(_this->_mutex);
+         _this->_cond.wait(lk);
+     }
+     _this->Execute();
++#endif
+     TVPOnThreadExited();
+     return nullptr;
+ }
+@@ -98,9 +110,14 @@
+ // }
+ //---------------------------------------------------------------------------
+ void tTVPThread::Resume() {
++#ifdef __EMSCRIPTEN__
++    if(Suspended.exchange(false) && !GetTerminated())
++        StartOwnedWorker();
++#else
+     Suspended = false;
+     _cond.notify_one();
+     // while((tjs_int32)ResumeThread(Handle) > 1) ;
++#endif
+ }
+ //---------------------------------------------------------------------------
+ 
+@@ -195,14 +212,22 @@
+ }
+ //---------------------------------------------------------------------------
+ 
+-std::vector<std::function<void()>> _OnThreadExitedEvents;
++static std::mutex TVPThreadExitMutex;
++static std::vector<std::function<void()>> TVPThreadExitEvents;
+ 
+ void TVPOnThreadExited() {
+-    for(const auto &ev : _OnThreadExitedEvents) {
++    // A plugin may register its cleanup while another worker is exiting.
++    // Do not hold the list lock while entering plugin code.
++    std::vector<std::function<void()>> callbacks;
++    {
++        std::lock_guard<std::mutex> lock(TVPThreadExitMutex);
++        callbacks = TVPThreadExitEvents;
++    }
++    for(const auto &ev : callbacks)
+         ev();
+-    }
+ }
+ 
+ void TVPAddOnThreadExitEvent(const std::function<void()> &ev) {
+-    _OnThreadExitedEvents.emplace_back(ev);
+-}
++    std::lock_guard<std::mutex> lock(TVPThreadExitMutex);
++    TVPThreadExitEvents.emplace_back(ev);
++}
+diff --git a/cpp/core/utils/win32/ThreadImpl.h b/cpp/core/utils/win32/ThreadImpl.h
+--- a/cpp/core/utils/win32/ThreadImpl.h
++++ b/cpp/core/utils/win32/ThreadImpl.h
+@@ -17,6 +17,7 @@
+ #include <atomic>
+ #endif
+ #include <condition_variable>
++#include <mutex>
+ #include <thread>
+ 
+ //---------------------------------------------------------------------------
+@@ -29,10 +30,14 @@
+     bool Terminated;
+ #endif
+     std::thread Handle;
+-    // DWORD ThreadId;
++#ifdef __EMSCRIPTEN__
++    // The owner starts a suspended thread once, after constructing its fields.
++    std::atomic<bool> Suspended;
++#else
+     std::mutex _mutex; // for suspend
+     std::condition_variable _cond;
+     bool Suspended;
++#endif
+ 
+     static void * /*__stdcall*/ StartProc(void *arg);
+ 
+diff --git a/cpp/core/utils/win32/TimerImpl.cpp b/cpp/core/utils/win32/TimerImpl.cpp
+--- a/cpp/core/utils/win32/TimerImpl.cpp
++++ b/cpp/core/utils/win32/TimerImpl.cpp
+@@ -59,6 +59,7 @@
+ 
+ private:
+     void Proc(NativeEvent &event);
++    bool ScanDue(tjs_uint64 &stepNext);
+ 
+     void AddItem(tTJSNI_Timer *item);
+ 
+@@ -112,53 +113,42 @@
+ }
+ 
+ //---------------------------------------------------------------------------
++// Timer deadlines are real elapsed time. A script may sample the accelerated
++// presentation clock, but a restore must not make unrelated timers due.
++// Both paths hold TVPTimerCS through the scan and deadline update.
++bool tTVPTimerThread::ScanDue(tjs_uint64 &stepNext) {
++    const auto now = TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS;
++    bool triggered = false;
++    for(auto *item : List) {
++        const auto interval = item->GetInterval();
++        if(!item->GetEnabled() || !interval)
++            continue;
++        const auto due = item->GetNextTick();
++        if(due < now) {
++            const auto missed = (now - due) / interval;
++            if(missed >= 40) {
++                item->Trigger(1);
++                item->SetNextTick(now + interval);
++            } else {
++                item->Trigger(static_cast<tjs_uint>(missed + 1));
++                item->SetNextTick(due + (missed + 1) * interval);
++            }
++            triggered = true;
++        }
++        const auto delay = item->GetNextTick() - now;
++        if(delay < stepNext)
++            stepNext = delay;
++    }
++    return triggered;
++}
++
+ void tTVPTimerThread::Execute() {
+     while(!GetTerminated()) {
+         tjs_uint64 step_next = (tjs_uint64)(tjs_int64)-1L; // invalid value
+-        bool stepped = false;
+-        tjs_uint64 curtick = TVPGetPresentationTick(&stepped) << TVP_SUBMILLI_FRAC_BITS;
+         tjs_uint32 sleeptime;
+-
+-        { // thread-protected
++        {
+             tTJSCriticalSectionHolder holder(TVPTimerCS);
+-
+-            bool any_triggered = false;
+-
+-            std::vector<tTJSNI_Timer *>::iterator i;
+-            for(i = List.begin(); i != List.end(); i++) {
+-                tTJSNI_Timer *item = *i;
+-
+-                if(!item->GetEnabled() || item->GetInterval() == 0)
+-                    continue;
+-
+-                if(item->GetNextTick() < curtick) {
+-                    tjs_uint n = static_cast<tjs_uint>(
+-                        (curtick - item->GetNextTick()) / item->GetInterval());
+-                    n++;
+-                    if(n > 40 || (stepped && n > 1)) {
+-                        // too large amount of event at once; discard
+-                        // rest
+-                        item->Trigger(1);
+-                        any_triggered = true;
+-                        item->SetNextTick(curtick + item->GetInterval());
+-                    } else {
+-                        item->Trigger(n);
+-                        any_triggered = true;
+-                        item->SetNextTick(item->GetNextTick() +
+-                                          n * item->GetInterval());
+-                    }
+-                }
+-
+-                tjs_uint64 to_next = item->GetNextTick() - curtick;
+-
+-                if(step_next == (tjs_uint64)(tjs_int64)-1L) {
+-                    step_next = to_next;
+-                } else {
+-                    if(step_next > to_next)
+-                        step_next = to_next;
+-                }
+-            }
+-
++            const bool any_triggered = ScanDue(step_next);
+             if(step_next != (tjs_uint64)(tjs_int64)-1L) {
+                 // too large step_next must be diminished to size of
+                 // DWORD.
+@@ -279,11 +269,11 @@
+ 
+         item->InternalSetEnabled(enabled);
+         if(enabled) {
+-            item->SetNextTick((TVPGetPresentationTick() << TVP_SUBMILLI_FRAC_BITS) +
++            item->SetNextTick((TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS) +
+                               item->GetInterval());
+         } else {
+             item->CancelEvents();
+-            item->ZeroPendingCount();
++            RemoveFromPendingItem(item);
+         }
+     } // end-of-thread-protected
+ 
+@@ -299,8 +289,8 @@
+         item->InternalSetInterval(interval);
+         if(item->GetEnabled()) {
+             item->CancelEvents();
+-            item->ZeroPendingCount();
+-            item->SetNextTick((TVPGetPresentationTick() << TVP_SUBMILLI_FRAC_BITS) +
++            RemoveFromPendingItem(item);
++            item->SetNextTick((TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS) +
+                               item->GetInterval());
+         }
+     } // end-of-thread-protected
+@@ -327,31 +317,9 @@
+         return;
+     tTJSCriticalSectionHolder holder(TVPTimerThread->TVPTimerCS);
+ 
+-    bool stepped = false;
+-    tjs_uint64 curtick = TVPGetPresentationTick(&stepped) << TVP_SUBMILLI_FRAC_BITS;
++    tjs_uint64 unused = ~tjs_uint64(0);
++    TVPTimerThread->ScanDue(unused);
+     std::vector<tTJSNI_Timer *>::iterator i;
+-    for(i = TVPTimerThread->List.begin(); i != TVPTimerThread->List.end();
+-        i++) {
+-        tTJSNI_Timer *item = *i;
+-
+-        if(!item->GetEnabled() || item->GetInterval() == 0)
+-            continue;
+-
+-        if(item->GetNextTick() < curtick) {
+-            tjs_uint n = static_cast<tjs_uint>(
+-                (curtick - item->GetNextTick()) / item->GetInterval());
+-            n++;
+-            if(n > 40 || (stepped && n > 1)) {
+-                // too large amount of event at once; discard rest
+-                item->Trigger(1);
+-                item->SetNextTick(curtick + item->GetInterval());
+-            } else {
+-                item->Trigger(n);
+-                item->SetNextTick(item->GetNextTick() +
+-                                  n * item->GetInterval());
+-            }
+-        }
+-    }
+ 
+     // 主线程就地消费 Pending（与 Proc 的派发路径等价）
+     if(!TVPTimerThread->Pending.empty()) {
+diff --git a/cpp/core/visual/BitmapIntf.cpp b/cpp/core/visual/BitmapIntf.cpp
+--- a/cpp/core/visual/BitmapIntf.cpp
++++ b/cpp/core/visual/BitmapIntf.cpp
+@@ -108,7 +108,11 @@
+         Bitmap = new tTVPBaseBitmap(TVPGetInitialBitmap());
+ 
+     iTJSDispatch2 *metainfo = nullptr;
++#ifdef __EMSCRIPTEN__
++    TVPLoadLayerGraphic(Bitmap, name, colorkey, nullptr, &metainfo);
++#else
+     TVPLoadGraphic(Bitmap, name, colorkey, 0, 0, glmNormal, nullptr, &metainfo);
++#endif
+     return metainfo;
+ }
+ //----------------------------------------------------------------------
+@@ -118,7 +122,13 @@
+     Loading = true;
+     // The queued command retains Owner while storing this as a raw companion;
+     // it takes no separate native-instance or bitmap-holder reference.
+-    Application->LoadImageRequest(Owner, this, name);
++    try {
++        Application->LoadImageRequest(Owner, this, name);
++    } catch(...) {
++        // A rejected request has no completion to reset the loading flag.
++        Loading = false;
++        throw;
++    }
+ }
+ //----------------------------------------------------------------------
+ void tTJSNI_Bitmap::Save(const ttstr &name, const ttstr &type,
+diff --git a/cpp/core/visual/GraphicsLoadThread.cpp b/cpp/core/visual/GraphicsLoadThread.cpp
+--- a/cpp/core/visual/GraphicsLoadThread.cpp
++++ b/cpp/core/visual/GraphicsLoadThread.cpp
+@@ -1,6 +1,7 @@
+ 
+ #include "tjsCommHead.h"
+ 
++#include <memory>
+ #include "BitmapIntf.h"
+ #include "GraphicsLoadThread.h"
+ #include "ThreadIntf.h"
+@@ -17,7 +18,7 @@
+ tTVPTmpBitmapImage::tTVPTmpBitmapImage() : MetaInfo(nullptr) {}
+ tTVPTmpBitmapImage::~tTVPTmpBitmapImage() {
+     if(bmp) {
+-        delete bmp;
++        bmp->Release();
+         bmp = nullptr;
+     }
+     if(MetaInfo) {
+@@ -47,6 +48,7 @@
+         img->bmp = new tTVPBitmap(w, h, 32);
+     } else if(img->bmp->GetWidth() != w || img->bmp->GetHeight() != h) {
+         img->bmp->Release();
++        img->bmp = nullptr;
+         img->bmp = new tTVPBitmap(w, h, 32);
+     }
+     switch(fmt) {
+@@ -126,76 +128,51 @@
+     HandleLoadedImage();
+ }
+ void tTVPAsyncImageLoader::HandleLoadedImage() {
+-    bool loading;
+-    do {
+-        loading = false;
+-        tTVPImageLoadCommand *cmd = nullptr;
++    for(;;) {
++        std::unique_ptr<tTVPImageLoadCommand> cmd;
+         {
+             tTJSCriticalSectionHolder cs(ImageQueueCS);
+-            if(!LoadedQueue.empty()) {
+-                cmd = LoadedQueue.front();
+-                LoadedQueue.pop();
+-                loading = true;
++            if(LoadedQueue.empty())
++                return;
++            cmd.reset(LoadedQueue.front());
++            LoadedQueue.pop();
++        }
++        // A retained script object can have been explicitly invalidated.
++        // Ownerless commands are native preloads and must still finish.
++        if(cmd->owner_ &&
++           cmd->owner_->IsValid(0, nullptr, nullptr, cmd->owner_) != TJS_S_TRUE)
++            continue;
++        cmd->bmp_->SetLoading(false);
++        auto *image = cmd->dest_;
++        if(!image->bmp && cmd->result_.IsEmpty())
++            cmd->result_ = TVPFormatMessage(TVPImageLoadError, cmd->path_);
++
++        tTJSVariant param[4];
++        const bool failed = !cmd->result_.IsEmpty();
++        iTJSDispatch2 *meta = nullptr;
++        if(!failed && cmd->owner_)
++            meta = TVPMetaInfoPairsToDictionary(image->MetaInfo);
++        param[0] = tTJSVariant(meta, meta);
++        if(meta)
++            meta->Release();
++        if(!failed) {
++            cmd->bmp_->SetSizeAndImageBuffer(image->bmp);
++            if(!TVPHasImageCache(cmd->path_, glmNormal, 0, 0, TVP_clNone)) {
++                // TVPPushGraphicCache consumes metadata even on failure.
++                auto *pairs = image->MetaInfo;
++                image->MetaInfo = nullptr;
++                TVPPushGraphicCache(cmd->path_, image->bmp, pairs);
+             }
+         }
+-        if(cmd != nullptr) {
+-            cmd->bmp_->SetLoading(false);
+-            if(cmd->result_.length() > 0) {
+-                // error
+-                tTJSVariant param[4];
+-                param[0] = tTJSVariant((iTJSDispatch2 *)nullptr,
+-                                       (iTJSDispatch2 *)nullptr);
+-                param[1] = 1; // true async
+-                param[2] = 1; // true error
+-                param[3] = cmd->result_; // error_mes
+-                static ttstr eventname(TJS_W("onLoaded"));
+-                if(cmd->owner_ &&
+-                   cmd->owner_->IsValid(0, nullptr, nullptr, cmd->owner_) ==
+-                       TJS_S_TRUE) {
+-                    TVPPostEvent(cmd->owner_, cmd->owner_, eventname, 0,
+-                                 TVP_EPT_IMMEDIATE, 4, param);
+-                }
+-
+-                if(cmd->dest_->MetaInfo) {
+-                    delete cmd->dest_->MetaInfo;
+-                    cmd->dest_->MetaInfo = nullptr;
+-                }
+-            } else {
+-                iTJSDispatch2 *metainfo =
+-                    TVPMetaInfoPairsToDictionary(cmd->dest_->MetaInfo);
+-
+-                cmd->bmp_->SetSizeAndImageBuffer(cmd->dest_->bmp);
+-                // 読込み完了時にもキャッシュチェック(非同期なので完了前に読み込まれている可能性あり)
+-                if(TVPHasImageCache(cmd->path_, glmNormal, 0, 0, TVP_clNone) ==
+-                   false) {
+-                    TVPPushGraphicCache(cmd->path_, cmd->dest_->bmp,
+-                                        cmd->dest_->MetaInfo);
+-                    cmd->dest_->MetaInfo = nullptr;
+-                } else {
+-                    delete cmd->dest_->MetaInfo;
+-                    cmd->dest_->MetaInfo = nullptr;
+-                }
+-                cmd->dest_->bmp->Release();
+-                cmd->dest_->bmp = nullptr;
+-
+-                tTJSVariant param[4];
+-                param[0] = tTJSVariant(metainfo, metainfo);
+-                if(metainfo)
+-                    metainfo->Release();
+-                param[1] = 1; // true async
+-                param[2] = 0; // false error
+-                param[3] = TJS_W(""); // error_mes
+-                static ttstr eventname(TJS_W("onLoaded"));
+-                if(cmd->owner_ &&
+-                   cmd->owner_->IsValid(0, nullptr, nullptr, cmd->owner_) ==
+-                       TJS_S_TRUE) {
+-                    TVPPostEvent(cmd->owner_, cmd->owner_, eventname, 0,
+-                                 TVP_EPT_IMMEDIATE, 4, param);
+-                }
+-            }
+-            delete cmd;
+-        }
+-    } while(loading);
++        if(cmd->owner_) {
++            param[1] = 1;
++            param[2] = failed ? 1 : 0;
++            param[3] = cmd->result_;
++            static ttstr eventname(TJS_W("onLoaded"));
++            TVPPostEvent(cmd->owner_, cmd->owner_, eventname, 0,
++                         TVP_EPT_IMMEDIATE, 4, param);
++        }
++    }
+ }
+ //---------------------------------------------------------------------------
+ 
+@@ -211,14 +188,12 @@
+     iTJSDispatch2 *metainfo = nullptr;
+     ttstr nname = TVPNormalizeStorageName(name);
+     if(TVPCheckImageCache(nname, &dest, glmNormal, 0, 0, TVP_clNone,
+-                          &metainfo)) {
++                          owner ? &metainfo : nullptr)) {
+         // キャッシュ内に発見、即座に読込みを完了する
+         if(bmp) {
+             bmp->CopyFrom(&dest);
+             bmp->SetLoading(false);
+         }
+-        // Deliberately precedes metainfo's balancing Release below.  A null
+-        // owner therefore returns with the cache-supplied reference leaked.
+         if(!owner)
+             return;
+         tTJSVariant param[4];
+@@ -251,7 +226,7 @@
+ void tTVPAsyncImageLoader::PushLoadQueue(iTJSDispatch2 *owner,
+                                          tTJSNI_Bitmap *bmp,
+                                          const ttstr &nname) {
+-    auto *cmd = new tTVPImageLoadCommand();
++    auto cmd = std::make_unique<tTVPImageLoadCommand>();
+     cmd->owner_ = owner;
+     // This AddRef is the command's only retention for the raw bmp_ companion;
+     // owner==nullptr leaves bmp_ wholly unretained.
+@@ -264,7 +239,8 @@
+ 
+     {
+         tTJSCriticalSectionHolder cs(CommandQueueCS);
+-        CommandQueue.push(cmd);
++        CommandQueue.push(cmd.get());
++        cmd.release();
+     }
+     PushCommandQueueEvent.Set();
+ }
+@@ -301,30 +277,31 @@
+ }
+ tTVPGraphicHandlerType *TVPGuessGraphicLoadHandler(ttstr &name);
+ void tTVPAsyncImageLoader::LoadImageFromCommand(tTVPImageLoadCommand *cmd) {
+-    ttstr ext = TVPExtractStorageExt(cmd->path_);
+-    tTVPGraphicHandlerType *handler = nullptr;
+-    ttstr name(cmd->path_);
+-    if(ext.IsEmpty()) {
+-        // missing extension
+-        handler = TVPGuessGraphicLoadHandler(name);
+-        //		cmd->result_ = TJS_W("Filename extension not found");
+-    } else {
+-        handler = TVPGetGraphicLoadHandler(ext);
+-    }
+-    if(handler) {
+-        try {
+-            tTVPStreamHolder holder(name);
+-            handler->Load(handler->FormatData, (void *)cmd->dest_,
+-                          TVPLoadGraphicAsync_SizeCallback,
+-                          TVPLoadGraphicAsync_ScanLineCallback,
+-                          TVPLoadGraphicAsync_MetaInfoPushCallback,
+-                          holder.Get(), -1, glmNormal);
+-        } catch(...) {
+-            // 例外は全てキャッチ
+-            cmd->result_ = TVPFormatMessage(TVPImageLoadError, cmd->path_);
+-        }
+-    } else {
+-        // error
+-        cmd->result_ = TVPFormatMessage(TVPUnknownGraphicFormat, cmd->path_);
+-    }
+-}
++    try {
++        const ttstr ext = TVPExtractStorageExt(cmd->path_).AsLowerCase();
++        ttstr name(cmd->path_);
++        auto *handler = ext.IsEmpty() ? TVPGuessGraphicLoadHandler(name)
++                                      : TVPGetGraphicLoadHandler(ext);
++#ifdef __EMSCRIPTEN__
++        if(!handler && ext == TJS_W(".mtn")) {
++            TVPLoadAsyncMotionGraphic(cmd->path_, cmd->dest_,
++                                      TVPLoadGraphicAsync_SizeCallback,
++                                      TVPLoadGraphicAsync_ScanLineCallback,
++                                      TVPLoadGraphicAsync_MetaInfoPushCallback);
++            return;
++        }
++#endif
++        if(!handler) {
++            cmd->result_ = TVPFormatMessage(TVPUnknownGraphicFormat, cmd->path_);
++            return;
++        }
++        tTVPStreamHolder holder(name);
++        handler->Load(handler->FormatData, cmd->dest_,
++                      TVPLoadGraphicAsync_SizeCallback,
++                      TVPLoadGraphicAsync_ScanLineCallback,
++                      TVPLoadGraphicAsync_MetaInfoPushCallback,
++                      holder.Get(), -1, glmNormal);
++    } catch(...) {
++        cmd->result_ = TVPFormatMessage(TVPImageLoadError, cmd->path_);
++    }
++}
+diff --git a/cpp/core/visual/GraphicsLoaderIntf.cpp b/cpp/core/visual/GraphicsLoaderIntf.cpp
+--- a/cpp/core/visual/GraphicsLoaderIntf.cpp
++++ b/cpp/core/visual/GraphicsLoaderIntf.cpp
+@@ -1336,7 +1336,7 @@
+ 
+     void AssignBitmap(tTVPBitmap *bmp) {
+         if(Bitmap)
+-            delete Bitmap, Bitmap = nullptr;
++            Bitmap->Release(), Bitmap = nullptr;
+         if(RawData)
+             delete[] RawData, RawData = nullptr;
+         if(Texture)
+@@ -1366,7 +1366,7 @@
+ 
+     void AssignTexture(iTVPTexture2D *tex) {
+         if(Bitmap)
+-            delete Bitmap, Bitmap = nullptr;
++            Bitmap->Release(), Bitmap = nullptr;
+         if(RawData)
+             delete[] RawData, RawData = nullptr;
+         if(Texture)
+@@ -1380,6 +1380,9 @@
+         Texture = tex;
+         Texture->AddRef();
+     }
++
++    // A texture-only entry cannot supply pixels to Bitmap.loadAsync.
++    bool HasBitmap() const { return Bitmap || RawData; }
+ 
+     void AssignToBitmap(tTVPBaseBitmap *bmp) const {
+         if(!TVPAllocGraphicCacheOnHeap) {
+@@ -1470,6 +1473,25 @@
+     }
+ }
+ //---------------------------------------------------------------------------
++// Keep one byte charge per key and enforce the limit on the insertion
++// that crosses it. Large one-off images must not evict the entire cache.
++static void TVPStoreGraphic(const tTVPGraphicsSearchData &key, tjs_uint32 hash,
++                            tTVPGraphicImageData *data) {
++    const tjs_uint size = data->GetSize();
++    auto *existing = TVPGraphicCache.FindAndTouchWithHash(key, hash);
++    const tjs_uint oldSize =
++        existing ? existing->GetObjectNoAddRef()->GetSize() : 0;
++    if(!TVPGraphicCacheEnabled || size > TVPGraphicCacheLimit) {
++        if(existing && TVPGraphicCache.DeleteWithHash(key, hash))
++            TVPGraphicCacheTotalBytes -= oldSize;
++        return;
++    }
++    tTVPGraphicImageHolder holder(data);
++    TVPGraphicCache.AddWithHash(key, hash, holder);
++    TVPGraphicCacheTotalBytes = TVPGraphicCacheTotalBytes - oldSize + size;
++    TVPCheckGraphicCacheLimit();
++}
++
+ void TVPClearGraphicCache() {
+     TVPGraphicCache.Clear();
+     TVPGraphicCacheTotalBytes = 0;
+@@ -1515,14 +1537,7 @@
+             data->MetaInfo = meta;
+             meta = nullptr;
+ 
+-            // check size limit
+-            TVPCheckGraphicCacheLimit();
+-
+-            // push into hash table
+-            tjs_uint datasize = data->GetSize();
+-            TVPGraphicCacheTotalBytes += datasize;
+-            tTVPGraphicImageHolder holder(data);
+-            TVPGraphicCache.AddWithHash(searchdata, hash, holder);
++            TVPStoreGraphic(searchdata, hash, data);
+         } catch(...) {
+             if(meta)
+                 delete meta;
+@@ -1554,7 +1569,7 @@
+ 
+         tTVPGraphicImageHolder *ptr =
+             TVPGraphicCache.FindAndTouchWithHash(searchdata, hash);
+-        if(ptr) {
++        if(ptr && ptr->GetObjectNoAddRef()->HasBitmap()) {
+             // found in cache
+             ptr->GetObjectNoAddRef()->AssignToBitmap(dest);
+             if(metainfo)
+@@ -1862,17 +1877,7 @@
+             data->MetaInfo = mi; // now mi is managed under tTVPGraphicImageData
+             mi = nullptr;
+ 
+-            // check size limit
+-            TVPCheckGraphicCacheLimit();
+-
+-            // push into hash table
+-            tjs_uint datasize = data->GetSize();
+-            //			if(datasize < TVPGraphicCacheLimit)
+-            //			{
+-            TVPGraphicCacheTotalBytes += datasize;
+-            tTVPGraphicImageHolder holder(data);
+-            TVPGraphicCache.AddWithHash(searchdata, hash, holder);
+-            //			}
++            TVPStoreGraphic(searchdata, hash, data);
+         }
+         bmp->Release();
+     } catch(...) {
+@@ -1959,17 +1964,7 @@
+             data->MetaInfo = mi; // now mi is managed under tTVPGraphicImageData
+             mi = nullptr;
+ 
+-            // check size limit
+-            TVPCheckGraphicCacheLimit();
+-
+-            // push into hash table
+-            tjs_uint datasize = data->GetSize();
+-            //			if(datasize < TVPGraphicCacheLimit)
+-            //			{
+-            TVPGraphicCacheTotalBytes += datasize;
+-            tTVPGraphicImageHolder holder(data);
+-            TVPGraphicCache.AddWithHash(searchdata, hash, holder);
+-            //			}
++            TVPStoreGraphic(searchdata, hash, data);
+         } else if(dest) {
+             tTVPGraphicImageData data;
+             if(texture) {
+@@ -2004,6 +1999,38 @@
+ }
+ 
+ #ifdef __EMSCRIPTEN__
++static tTVPGraphicHandlerType *TVPFindMotionStill(const ttstr &name, ttstr &still) {
++    const ttstr ext = TVPExtractStorageExt(name).AsLowerCase();
++    if(ext != TJS_W(".mtn") || TVPGetGraphicLoadHandler(ext))
++        return nullptr;
++    still = TVPChopStorageExt(name);
++    if(TVPExtractStorageName(still).IsEmpty())
++        return nullptr;
++    return TVPGuessGraphicLoadHandler(still);
++}
++
++// Use the ordinary image router before trying a still. An I/O error or a
++// recognized but corrupt image remains an error. Cache only the decoded name.
++void TVPLoadAsyncMotionGraphic(ttstr &name, void *context,
++                               tTVPGraphicSizeCallback size,
++                               tTVPGraphicScanLineCallback scan,
++                               tTVPMetaInfoPushCallback meta) {
++    try {
++        tTVPStreamHolder stream(name);
++        TVPLoadGraphicRouter(nullptr, context, size, scan, meta,
++                             stream.Get(), -1, glmNormal);
++    } catch(const tTVPUnrecognizedImage &) {
++        ttstr still;
++        auto *handler = TVPFindMotionStill(name, still);
++        if(!handler)
++            throw;
++        tTVPStreamHolder stream(still);
++        handler->Load(handler->FormatData, context, size, scan, meta,
++                      stream.Get(), -1, glmNormal);
++        name = still;
++    }
++}
++
+ // A motion container can reach Layer.loadImages when a game expects a
+ // graphic layer in place of a motion player. Honor all normal loaders first.
+ // Look for a companion still using the engine's own extension search order.
+@@ -2012,15 +2039,9 @@
+     try {
+         TVPLoadGraphic(dest, name, key, 0, 0, glmNormal, province, meta);
+     } catch(const tTVPUnrecognizedImage &) {
+-        const ttstr ext = TVPExtractStorageExt(name).AsLowerCase();
+-        if(ext != TJS_W(".mtn") || TVPGetGraphicLoadHandler(ext))
++        ttstr still;
++        if(!TVPFindMotionStill(name, still))
+             throw;
+-
+-        ttstr still = TVPChopStorageExt(name);
+-        if(TVPExtractStorageName(still).IsEmpty() ||
+-           !TVPGuessGraphicLoadHandler(still))
+-            throw;
+-
+         // The ordinary cache entry belongs to the still, never the motion.
+         TVPLoadGraphic(dest, still, key, 0, 0, glmNormal, province, meta);
+     }
+@@ -2194,14 +2215,7 @@
+             data->MetaInfo = mi; // now mi is managed under tTVPGraphicImageData
+             mi = nullptr;
+ 
+-            // check size limit
+-            TVPCheckGraphicCacheLimit();
+-
+-            // push into hash table
+-            tjs_uint datasize = data->GetSize();
+-            TVPGraphicCacheTotalBytes += datasize;
+-            tTVPGraphicImageHolder holder(data);
+-            TVPGraphicCache.AddWithHash(item.searchdata, hash, holder);
++            TVPStoreGraphic(item.searchdata, hash, data);
+             ret = bmp->GetWidth() * bmp->GetHeight() * bmp->GetBPP() / 8;
+             bmp->Release();
+         } catch(...) {
+diff --git a/cpp/core/visual/GraphicsLoaderIntf.h b/cpp/core/visual/GraphicsLoaderIntf.h
+--- a/cpp/core/visual/GraphicsLoaderIntf.h
++++ b/cpp/core/visual/GraphicsLoaderIntf.h
+@@ -310,6 +310,10 @@
+ //---------------------------------------------------------------------------
+ 
+ #ifdef __EMSCRIPTEN__
++extern void TVPLoadAsyncMotionGraphic(ttstr &name, void *context,
++                                      tTVPGraphicSizeCallback size,
++                                      tTVPGraphicScanLineCallback scan,
++                                      tTVPMetaInfoPushCallback meta);
+ extern void TVPLoadLayerGraphic(iTVPBaseBitmap *dest, const ttstr &name,
+                                 tjs_int key, ttstr *province,
+                                 iTJSDispatch2 **meta);
+diff --git a/cpp/core/visual/LayerIntf.cpp b/cpp/core/visual/LayerIntf.cpp
+--- a/cpp/core/visual/LayerIntf.cpp
++++ b/cpp/core/visual/LayerIntf.cpp
+@@ -491,6 +491,10 @@
+     // is primarylayer ?
+     // ask window to create layer manager
+     if(!lay) {
++        // A script dictionary can return success with a void property. A
++        // primary layer needs a live owner before its manager can register.
++        if(!lto)
++            TVPThrowExceptionMessage(TJS_W("Missing layer tree owner"));
+         // The new-expression completes construction before publishing Manager.
+         // Once published, AttachPrimary and RegisterSelfToWindow run in this
+         // order with no manager rollback in this function if either call exits
+diff --git a/cpp/plugins/motionplayer/EmotePlayer.cpp b/cpp/plugins/motionplayer/EmotePlayer.cpp
+--- a/cpp/plugins/motionplayer/EmotePlayer.cpp
++++ b/cpp/plugins/motionplayer/EmotePlayer.cpp
+@@ -52,7 +52,7 @@
+         // ResourceManager and pass the literal 20 MiB source-cache byte budget.
+         tTJSVariant kag;
+         TVPExecuteExpression(TJS_W("global.kag"), &kag);
+-        _rm = new ResourceManager(kag, 0x01400000);
++        _rm = std::make_unique<ResourceManager>(kag, 0x01400000);
+ 
+         // The dispatch is a constructor-stack owner, not an EmoteObject field.
+         // All four producers call CreateAdaptor with sticky=true and the
+@@ -66,11 +66,11 @@
+         {
+             tTJSVariant rmDispatch;
+             using RMAdaptor = ncbInstanceAdaptor<ResourceManager>;
+-            if(auto *dispatch = RMAdaptor::CreateAdaptor(_rm, true)) {
++            if(auto *dispatch = RMAdaptor::CreateAdaptor(_rm.get(), true)) {
+                 rmDispatch = tTJSVariant(dispatch, dispatch);
+                 dispatch->Release();
+             }
+-            _engine = new EmoteEngine(rmDispatch);
++            _engine = std::make_unique<EmoteEngine>(rmDispatch);
+         }
+ 
+         // Path-vector copy begins only after both heap objects are established
+@@ -112,21 +112,12 @@
+     // has no virtual/deleting destructor of its own: each raw-owner delete below
+     // lowers to the ordinary pointee destructor followed by scalar operator
+     // delete. EmoteObject itself is deallocated later by its D3D outer owner.
+-    EmoteObject::~EmoteObject() {
+-        delete _engine;
+-        delete _rm;
+-    }
+-
+-    // The copy remains a raw local throughout state transfer. Its new-expression
+-    // cleanup deletes only pending storage when the EmoteObject constructor
+-    // throws. Once construction completes, serialize failure leaks the complete
+-    // copy; unserialize failure destroys the live state Variant but still leaks
+-    // the copy. Do not add a guard that repairs those four-reference frontiers.
++    EmoteObject::~EmoteObject() = default;
++
+     EmoteObject *EmoteObject::clone_guess() {
+-        auto *copy = new EmoteObject(_modulePaths);
+-        tTJSVariant state = _engine->serializeState_guess();
+-        copy->_engine->unserializeState_guess(state);
+-        return copy;
++        auto copy = std::make_unique<EmoteObject>(_modulePaths);
++        copy->_engine->unserializeState_guess(_engine->serializeState_guess());
++        return copy.release();
+     }
+ 
+     D3DEmotePlayer::D3DEmotePlayer(D3DLayer *d3dLayerOwner)
+@@ -146,11 +137,19 @@
+         clear();
+     }
+ 
+-    // D3DLayer invokes this from matrix-change and update fan-out. The native
+-    // path compares exact floats and only dereferences primary on scale change.
+-    // It always returns true and never reads the shell's script-visible
+-    // `_visible` byte; that byte is dormant compatibility state.
++    const EmoteObject &D3DEmotePlayer::obj() const {
++        if(!_primaryObj)
++            throw eTJSError(ttstr(TJS_W("No motion loaded")));
++        return *_primaryObj;
++    }
++
++    EmoteObject &D3DEmotePlayer::obj() {
++        return const_cast<EmoteObject &>(static_cast<const D3DEmotePlayer *>(this)->obj());
++    }
++
+     bool D3DEmotePlayer::IsVisible() {
++        if(!_visible || !_primaryObj || !GetD3DLayerOwner())
++            return false;
+         const float ownerScale = TVPGetD3DLayerScaleX(GetD3DLayerOwner());
+         if(_baseScale != ownerScale) {
+             _baseScale = ownerScale;
+@@ -167,6 +166,9 @@
+     // Transform the zero origin through D3DLayer, then enter the Player's
+     // direct-texture route with the compositor's native target texture.
+     void D3DEmotePlayer::Draw(iTVPTexture2D *target) {
++        // Layer draw fan-out may run independently of a visibility query.
++        if(!target || !_visible || !_primaryObj || !GetD3DLayerOwner())
++            return;
+         float x = 0.0f;
+         float y = 0.0f;
+         GetD3DLayerOwner()->TransformPoint(x, y);
+@@ -184,7 +186,7 @@
+     }
+ 
+     bool D3DEmotePlayer::getAnimating() const {
+-        return engine().getAnimating_guess();
++        return _primaryObj && engine().getAnimating_guess();
+     }
+ 
+     D3DEmoteModule *D3DEmotePlayer::getModule() const {
+@@ -219,8 +221,11 @@
+     }
+ 
+     void D3DEmotePlayer::load(const std::vector<ttstr> &modulePaths) {
++        if(modulePaths.empty())
++            throw eTJSError(ttstr(TJS_W("Expected a motion resource")));
++        auto next = std::make_unique<EmoteObject>(modulePaths);
+         clear();
+-        _primaryObj = new EmoteObject(modulePaths);
++        _primaryObj = next.release();
+     }
+ 
+     tjs_error D3DEmotePlayer::loadCompat(tTJSVariant *,
+@@ -236,14 +241,14 @@
+         return TJS_S_OK;
+     }
+ 
+-    // Shell construction immediately registers a listener on the borrowed
+-    // D3DLayer. The new-expression cleanup owns pending shell storage only until
+-    // that constructor returns. A later EmoteObject clone exception therefore
+-    // leaks both the completed shell and its live listener registration.
+     D3DEmotePlayer *D3DEmotePlayer::clone(D3DLayer *d3dLayerOwner) {
+-        auto *copy = new D3DEmotePlayer(d3dLayerOwner);
+-        copy->_primaryObj = obj().clone_guess();
+-        return copy;
++        auto copy = std::make_unique<D3DEmotePlayer>(d3dLayerOwner);
++        copy->_visible = _visible;
++        copy->_smoothing = _smoothing;
++        copy->_userScale = _userScale;
++        if(_primaryObj)
++            copy->_primaryObj = obj().clone_guess();
++        return copy.release();
+     }
+ 
+     void D3DEmotePlayer::show() {
+@@ -254,17 +259,27 @@
+         _visible = false;
+     }
+ 
+-    // All four current references first require an Object, probe its native
+-    // D3DEmotePlayer instance without raising on a class mismatch, and then
+-    // unconditionally throw the same TODO eTJSError.
+     void D3DEmotePlayer::assignState(tTJSVariant state) {
+-        iTJSDispatch2 *object = state.AsObjectNoAddRef();
+-        if(object) {
+-            (void)ncbInstanceAdaptor<D3DEmotePlayer>::GetNativeInstance(
+-                object, false);
+-        }
+-        TVPThrowExceptionMessage(
+-            TJS_W("TODO: implement D3DEmotePlayer::assignState()"));
++        if(state.Type() != tvtObject || !state.AsObjectNoAddRef())
++            throw eTJSError(ttstr(TJS_W("Expected a motion player or state")));
++        auto *other = ncbInstanceAdaptor<D3DEmotePlayer>::GetNativeInstance(
++            state.AsObjectNoAddRef(), false);
++        if(other == this)
++            return;
++        if(other) {
++            if(!other->_primaryObj) {
++                clear();
++                return;
++            }
++            auto next = std::unique_ptr<EmoteObject>(other->obj().clone_guess());
++            clear();
++            _primaryObj = next.release();
++            _userScale = other->_userScale;
++            _visible = other->_visible;
++            _smoothing = other->_smoothing;
++        } else {
++            engine().unserializeState_guess(state);
++        }
+     }
+ 
+     void D3DEmotePlayer::setRot(double rot, double transition, double ease) {
+@@ -276,8 +291,9 @@
+             target._queuing);
+     }
+ 
+-    // All four current references return a hardcoded 0.0.
+-    double D3DEmotePlayer::getRot() { return 0.0; }
++    double D3DEmotePlayer::getRot() {
++        return _primaryObj ? engine()._ctlAngle->currentRad : 0.0;
++    }
+ 
+     void D3DEmotePlayer::setCoord(double x, double y, double transition,
+                                double ease) {
+@@ -292,17 +308,20 @@
+     }
+ 
+     void D3DEmotePlayer::setScale(double s, double transition, double ease) {
++        EmoteEngine &target = engine();
+         _userScale = static_cast<float>(s);
+         const float finalScale = _baseScale * _userScale;
+-        EmoteEngine &target = engine();
+         target._dirty = true;
+         EmoteVarController_setTarget_guess(
+             target._ctlScale.get(), &finalScale, static_cast<float>(transition),
+             static_cast<float>(ease), target._queuing);
+     }
+ 
+-    // All four current references return a hardcoded 1.0.
+-    double D3DEmotePlayer::getScale() { return 1.0; }
++    double D3DEmotePlayer::getScale() {
++        if(!_primaryObj || !_baseScale)
++            return _userScale;
++        return engine()._ctlScale->currentValue[0] / _baseScale;
++    }
+ 
+     void D3DEmotePlayer::setColor(tjs_int color, double transition, double ease) {
+         const auto packed = static_cast<tjs_uint32>(color);
+@@ -319,8 +338,15 @@
+             static_cast<float>(ease), target._queuing);
+     }
+ 
+-    // All four current references return a hardcoded 0.
+-    tjs_int D3DEmotePlayer::getColor() { return 0; }
++    tjs_int D3DEmotePlayer::getColor() {
++        if(!_primaryObj)
++            return 0;
++        const auto *value = engine()._ctlColor->currentValue;
++        tjs_uint32 packed = 0;
++        for(unsigned i = 0; i < 4; ++i)
++            packed |= static_cast<tjs_uint32>(std::clamp(value[i], 0.f, 255.f)) << (8 * i);
++        return static_cast<tjs_int>(packed);
++    }
+ 
+     // --- Variable system ---
+     // All four D3D shells forward the label and three binary64 values directly
+@@ -340,39 +366,55 @@
+         return engine().getVariable(label);
+     }
+ 
+-    // All five query functions are intentional TODO leaves in every current
+-    // reference binary. They do not read their index arguments before throwing.
++    namespace {
++        bool isMotionObject(const tTJSVariant &value) {
++            return value.Type() == tvtObject && value.AsObjectNoAddRef();
++        }
++        tjs_int motionCount(const tTJSVariant &array) {
++            return isMotionObject(array) ? detail::motionPropGetCount(array) : 0;
++        }
++    }
++
+     tjs_int D3DEmotePlayer::countVariables() {
+-        TVPThrowExceptionMessage(
+-            TJS_W("TODO: implement D3DEmotePlayer::countVariables()"));
+-        return 0;
+-    }
+-
+-    ttstr D3DEmotePlayer::getVariableLabelAt(tjs_int) {
+-        TVPThrowExceptionMessage(
+-            TJS_W("TODO: implement D3DEmotePlayer::getVariableLabelAt()"));
+-        return {};
+-    }
+-
+-    tjs_int D3DEmotePlayer::countVariableFrameAt(tjs_int) {
+-        TVPThrowExceptionMessage(
+-            TJS_W("TODO: implement D3DEmotePlayer::countVariableFrameAt()"));
+-        return 0;
+-    }
+-
+-    ttstr D3DEmotePlayer::getVariableFrameLabelAt(tjs_int, tjs_int) {
+-        TVPThrowExceptionMessage(
+-            TJS_W("TODO: implement D3DEmotePlayer::getVariableFrameLabelAt()"));
+-        return {};
+-    }
+-
+-    double D3DEmotePlayer::getVariableFrameValueAt(tjs_int, tjs_int) {
+-        TVPThrowExceptionMessage(
+-            TJS_W("TODO: implement D3DEmotePlayer::getVariableFrameValueAt()"));
+-        return 0.0;
+-    }
+-
+-    // --- Wind/Force ---
++        return _primaryObj ? motionCount(engine()._variableLabelsBase) : 0;
++    }
++
++    ttstr D3DEmotePlayer::getVariableLabelAt(tjs_int index) {
++        if(index < 0 || index >= countVariables())
++            return {};
++        return ttstr(detail::motionPropGetByNum(engine()._variableLabelsBase, index));
++    }
++
++    tTJSVariant D3DEmotePlayer::variableFrames(tjs_int index) {
++        const ttstr label = getVariableLabelAt(index);
++        if(label.IsEmpty() || !isMotionObject(engine()._variableFrameLists))
++            return {};
++        return detail::motionPropGet(engine()._variableFrameLists, label.c_str());
++    }
++
++    tTJSVariant D3DEmotePlayer::variableFrame(tjs_int index, tjs_int frame) {
++        auto items = variableFrames(index);
++        if(frame < 0 || frame >= motionCount(items))
++            return {};
++        return detail::motionPropGetByNum(items, frame);
++    }
++
++    tjs_int D3DEmotePlayer::countVariableFrameAt(tjs_int index) {
++        return motionCount(variableFrames(index));
++    }
++
++    ttstr D3DEmotePlayer::getVariableFrameLabelAt(tjs_int index, tjs_int frame) {
++        auto item = variableFrame(index, frame);
++        if(!isMotionObject(item))
++            return {};
++        return detail::motionPropGetString(item, TJS_W("label"));
++    }
++
++    double D3DEmotePlayer::getVariableFrameValueAt(tjs_int index, tjs_int frame) {
++        auto item = variableFrame(index, frame);
++        return isMotionObject(item) ? detail::motionPropGetDouble(item, TJS_W("frame")) : 0.0;
++    }
++
+     void D3DEmotePlayer::startWind(float minAngle, float maxAngle,
+                                    float amplitude, float freqX,
+                                    float freqY) {
+@@ -473,7 +515,7 @@
+     // zero-dt gate; a nonzero call performs one pointer hop to the shared Engine
+     // core without writing any shell/Engine progress accumulator.
+     void D3DEmotePlayer::progress(double dt) {
+-        if(dt != 0.0) {
++        if(_primaryObj && dt != 0.0) {
+             engine().progress(dt);
+         }
+     }
+@@ -484,16 +526,14 @@
+             label, x, y, duration, power);
+     }
+ 
+-    [[noreturn]] tTJSVariant D3DEmotePlayer::getOuterForce() {
+-        // All four current references intentionally expose this TODO boundary.
+-        throw eTJSError(
+-            ttstr(TJS_W("TODO: implement D3DEmotePlayer::getOuterForce()")));
++    tTJSVariant D3DEmotePlayer::getOuterForce() {
++        return _primaryObj ? engine().serializeOuterForceState_guess() : tTJSVariant();
+     }
+ 
+     bool D3DEmotePlayer::contains(ttstr label, double x, double y) {
+         // The four facades resolve the raw label recursively and consume the
+         // current geometry without visibility, empty-label or update gates.
+-        return player().hitTestLayerByRawLabel_guess(label, x, y);
++        return _primaryObj && _visible && player().hitTestLayerByRawLabel_guess(label, x, y);
+     }
+ 
+     // ============================================================
+diff --git a/cpp/plugins/motionplayer/EmotePlayer.h b/cpp/plugins/motionplayer/EmotePlayer.h
+--- a/cpp/plugins/motionplayer/EmotePlayer.h
++++ b/cpp/plugins/motionplayer/EmotePlayer.h
+@@ -82,8 +82,8 @@
+         }
+ 
+     private:
+-        ResourceManager *_rm = nullptr; // raw owner; ctor failure may leak it
+-        EmoteEngine *_engine = nullptr; // raw owner; ctor failure may leak it
++        std::unique_ptr<ResourceManager> _rm; // raw owner; ctor failure may leak it
++        std::unique_ptr<EmoteEngine> _engine; // raw owner; ctor failure may leak it
+         std::vector<ttstr> _modulePaths; // resource paths, refcounted handles
+     };
+ 
+@@ -333,10 +333,7 @@
+         }
+ 
+         // The native member name is the historical misspelling `queing`.
+-        // Its callbacks follow the unchecked primary-object chain to the same
+-        // Engine append/replace byte as Motion.EmotePlayer.queuing. The typed
+-        // Boolean argument is ignored: every assignment stores true.
+-        void setQueuing(bool) { engine()._queuing = true; }
++        void setQueuing(bool value) { engine()._queuing = value; }
+         [[nodiscard]] bool getQueuing() const { return engine()._queuing; }
+ 
+         void setHairScale(double v) { engine()._hairScale = v; }
+@@ -360,7 +357,7 @@
+         [[nodiscard]] bool getAnimating() const;
+ 
+         [[nodiscard]] bool getModified() const {
+-            return player().getRootModified_guess();
++            return _primaryObj && player().getRootModified_guess();
+         }
+ 
+         [[nodiscard]] D3DEmoteModule *getModule() const;
+@@ -428,7 +425,7 @@
+ 
+         void setOuterForce(ttstr label, double x, double y,
+                            double duration, double power);
+-        [[noreturn]] tTJSVariant getOuterForce();
++        tTJSVariant getOuterForce();
+         // The native surface has only the (label, x, y) form; the former AABB
+         // overload was a port invention.
+         bool contains(ttstr label, double x, double y);
+@@ -445,12 +442,12 @@
+         bool IsVisible() override;
+         void Draw(iTVPTexture2D *target) override;
+ 
+-        // Primary-slot access is deliberately unchecked. The native API relies
+-        // on load-before-use sequencing after construction or clear.
+-        EmoteObject &obj() { return *_primaryObj; }
+-        [[nodiscard]] const EmoteObject &obj() const { return *_primaryObj; }
+-        EmoteEngine &engine() { return _primaryObj->engine(); }
+-        [[nodiscard]] const EmoteEngine &engine() const { return _primaryObj->engine(); }
++        EmoteObject &obj();
++        [[nodiscard]] const EmoteObject &obj() const;
++        EmoteEngine &engine() { return obj().engine(); }
++        [[nodiscard]] const EmoteEngine &engine() const { return obj().engine(); }
++        tTJSVariant variableFrames(tjs_int index);
++        tTJSVariant variableFrame(tjs_int index, tjs_int frame);
+         Player &player() { return engine().player(); }
+         [[nodiscard]] const Player &player() const { return engine().player(); }
+ 
+@@ -466,7 +463,7 @@
+         // Shell scalar state follows the two owned slots in source order.
+         float _baseScale = 1.0f;
+         float _userScale = 1.0f;
+-        bool _visible = false;
++        bool _visible = true; // preserve drawing by default until explicitly hidden
+         bool _smoothing = false;
+     };
+ 
+diff --git a/cpp/plugins/motionplayer/RuntimeSupport.cpp b/cpp/plugins/motionplayer/RuntimeSupport.cpp
+--- a/cpp/plugins/motionplayer/RuntimeSupport.cpp
++++ b/cpp/plugins/motionplayer/RuntimeSupport.cpp
+@@ -232,23 +232,23 @@
+ 
+     tTJSVariant createLayerVariant_guess(
+         const tTJSVariant &owner, const tTJSVariant &parent) {
+-        // The references keep both factory outputs as raw locals. CreateNew's
+-        // status is ignored, and no null check or scope guard is present: a
+-        // normal failure that leaves created null reaches created->Release(),
+-        // while an exception from CreateNew leaks the acquired global ref.
+-        iTJSDispatch2 *global = TVPGetScriptDispatch();
++        auto release = [](iTJSDispatch2 *p) { p->Release(); };
++        using Dispatch = std::unique_ptr<iTJSDispatch2, decltype(release)>;
++        Dispatch global(TVPGetScriptDispatch(), release);
++        if(!global)
++            throw eTJSError(ttstr(TJS_W("Motion script context is unavailable")));
+         iTJSDispatch2 *created = nullptr;
+         tTJSVariant *args[] = {
+             const_cast<tTJSVariant *>(&owner),
+             const_cast<tTJSVariant *>(&parent)
+         };
+-        (void)global->CreateNew(
++        const auto status = global->CreateNew(
+             0, TJS_W("Layer"), &layerClassMemberHint_guess,
+-            &created, 2, args, global);
+-        tTJSVariant result(created, created);
+-        created->Release();
+-        global->Release();
+-        return result;
++            &created, 2, args, global.get());
++        Dispatch layer(created, release);
++        if(TJS_FAILED(status) || !layer)
++            throw eTJSError(ttstr(TJS_W("Cannot create motion layer")));
++        return tTJSVariant(layer.get(), layer.get());
+     }
+ 
+     namespace {

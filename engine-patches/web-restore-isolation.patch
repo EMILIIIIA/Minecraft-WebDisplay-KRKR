@@ -1,0 +1,296 @@
+diff --git a/cpp/core/base/impl/SystemImpl.cpp b/cpp/core/base/impl/SystemImpl.cpp
+--- a/cpp/core/base/impl/SystemImpl.cpp
++++ b/cpp/core/base/impl/SystemImpl.cpp
+@@ -21,6 +21,9 @@
+ #include "StorageIntf.h"
+ #include "StorageImpl.h"
+ #include "TickCount.h"
++#ifdef __EMSCRIPTEN__
++#include "TimerIntf.h"
++#endif
+ #include "ComplexRect.h"
+ #include "WindowImpl.h"
+ #include "SystemControl.h"
+@@ -713,8 +716,16 @@
+     //----------------------------------------------------------------------
+ #ifdef __EMSCRIPTEN__
+     TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/ wdStepPresentation) {
+-        const bool advanced = TVPStepPresentation();
+-        if(result) *result = (tjs_int)advanced;
++        tjs_uint units = 0;
++        const tjs_int budget = numparams > 1 ? (tjs_int)*param[1] : 1;
++        if(budget > 0) {
++            if(numparams && param[0]->Type() == tvtObject)
++                units = TVPAdvancePresentationWait(param[0]->AsObjectNoAddRef(), budget);
++            // Legacy/no timer: only the presentation clock can move.
++            if(!units && TVPStepPresentation())
++                units = 1;
++        }
++        if(result) *result = (tjs_int)units;
+         return TJS_S_OK;
+     }
+     TJS_END_NATIVE_STATIC_METHOD_DECL_OUTER(cls, wdStepPresentation)
+diff --git a/cpp/core/utils/TickCount.cpp b/cpp/core/utils/TickCount.cpp
+--- a/cpp/core/utils/TickCount.cpp
++++ b/cpp/core/utils/TickCount.cpp
+@@ -150,15 +150,15 @@
+     return TVPGetTickCount() + TVPPresentationOffset.load(std::memory_order_relaxed);
+ }
+ 
+-bool TVPStepPresentation() {
++bool TVPStepPresentation(tjs_uint units) {
+     // Called only by the script thread. Do not let a catch-up burst of
+     // timer events advance more than once per real sampling interval.
+     static tjs_uint64 last = 0;
+     const auto now = TVPGetTickCount();
+-    if(now < last + 50)
++    if(units == 0 || units > 3 || now < last + 50)
+         return false;
+     last = now;
+-    TVPPresentationOffset.fetch_add(600, std::memory_order_relaxed);
++    TVPPresentationOffset.fetch_add(units * TVPPresentationStepMs, std::memory_order_relaxed);
+     return true;
+ }
+ #endif
+diff --git a/cpp/core/utils/TickCount.h b/cpp/core/utils/TickCount.h
+--- a/cpp/core/utils/TickCount.h
++++ b/cpp/core/utils/TickCount.h
+@@ -19,8 +19,9 @@
+ // Presentation time is used by script clock reads and visual effects only.
+ // Timer scheduling, audio and monotonic deadlines stay on TVPGetTickCount().
+ #ifdef __EMSCRIPTEN__
++inline constexpr tjs_uint64 TVPPresentationStepMs = 600;
+ tjs_uint64 TVPGetPresentationTick();
+-bool TVPStepPresentation();
++bool TVPStepPresentation(tjs_uint units = 1);
+ #else
+ inline tjs_uint64 TVPGetPresentationTick() { return TVPGetTickCount(); }
+ #endif
+diff --git a/cpp/core/utils/TimerIntf.h b/cpp/core/utils/TimerIntf.h
+--- a/cpp/core/utils/TimerIntf.h
++++ b/cpp/core/utils/TimerIntf.h
+@@ -20,6 +20,11 @@
+ //---------------------------------------------------------------------------
+ // global variables
+ //---------------------------------------------------------------------------
++#ifdef __EMSCRIPTEN__
++// Advance just the pending KAG timeout selected by a cold restore.
++// Returns actual 600 ms units charged to the caller's remaining budget.
++tjs_uint TVPAdvancePresentationWait(iTJSDispatch2 *timer, tjs_uint budget);
++#endif
+ extern bool TVPLimitTimerCapacity;
+ // limit timer capacity to one
+ //---------------------------------------------------------------------------
+diff --git a/cpp/core/utils/win32/TimerImpl.cpp b/cpp/core/utils/win32/TimerImpl.cpp
+--- a/cpp/core/utils/win32/TimerImpl.cpp
++++ b/cpp/core/utils/win32/TimerImpl.cpp
+@@ -90,6 +90,7 @@
+ 
+ #ifdef __EMSCRIPTEN__
+     static void FrameScan();
++    tjs_uint AdvanceWait(tTJSNI_Timer *timer, tjs_uint budget);
+ #endif
+ 
+ } static *TVPTimerThread = nullptr;
+@@ -334,6 +335,46 @@
+ }
+ 
+ void TVPTimerThreadFrameScan() { tTVPTimerThread::FrameScan(); }
++
++// Script thread only. Adjust a single upcoming deadline under the same
++// lock as both due scans. Keep interval, capacity and the real clock intact.
++// Clamp at now so one step cannot enqueue a burst of missed timer events.
++tjs_uint tTVPTimerThread::AdvanceWait(tTJSNI_Timer *timer, tjs_uint budget) {
++    tjs_uint units = 1;
++    {
++        tTJSCriticalSectionHolder holder(TVPTimerCS);
++        if(std::find(List.begin(), List.end(), timer) == List.end() ||
++           !timer->GetEnabled() || !timer->GetInterval() ||
++           timer->PendingCount || timer->AreEventsInQueue())
++            return 0;
++        const auto now = TVPGetTickCount() << TVP_SUBMILLI_FRAC_BITS;
++        const auto due = timer->GetNextTick();
++        if(due <= now || !budget)
++            return 0;
++        // Combine at most three quanta for a long active timeout. Never
++        // borrow from the next wait or increase the total restore budget.
++        constexpr auto quantum = TVPPresentationStepMs << TVP_SUBMILLI_FRAC_BITS;
++        while(units < 3 && units < budget && due - now >= (units + 1) * quantum)
++            ++units;
++        if(!TVPStepPresentation(units))
++            return 0;
++        const auto step = units * quantum;
++        timer->SetNextTick(due - now <= step ? now : due - step);
++    }
++    Event.Set();
++    return units;
++}
++
++tjs_uint TVPAdvancePresentationWait(iTJSDispatch2 *timer, tjs_uint budget) {
++    if(!timer || !TVPTimerThread)
++        return 0;
++    iTJSNativeInstance *native = nullptr;
++    if(TJS_SUCCEEDED(timer->NativeInstanceSupport(
++           TJS_NIS_GETINSTANCE, tTJSNC_Timer::ClassID, &native)) &&
++       native && TVPTimerThread)
++        return TVPTimerThread->AdvanceWait(static_cast<tTJSNI_Timer *>(native), budget);
++    return 0;
++}
+ #endif
+ //---------------------------------------------------------------------------
+ void tTVPTimerThread::Init() {
+diff --git a/cpp/core/visual/LayerIntf.cpp b/cpp/core/visual/LayerIntf.cpp
+--- a/cpp/core/visual/LayerIntf.cpp
++++ b/cpp/core/visual/LayerIntf.cpp
+@@ -7966,18 +7966,18 @@
+             // selfupdate member found
+         }
+ 
+-        // check callback member of 'options'
+-        TransTickCallback = tTJSVariantClosure(nullptr, nullptr);
++        // The local variant owns the callback until the provider accepts the
++        // transition. A rejected request must not retain it on this layer.
++        tTJSVariantClosure nextTick(nullptr, nullptr);
++        bool customTick = false;
+         static ttstr callback_name(TJS_W("callback"));
+-        UseTransTickCallback = false;
+         if(TJS_SUCCEEDED(options.PropGet(0, callback_name.c_str(),
+                                          callback_name.GetHint(), &var,
+                                          nullptr))) {
+             // selfupdate member found
+             if(var.Type() != tvtVoid) {
+-                TransTickCallback = var.AsObjectClosure(); // AddRef() is
+-                                                           // performed here
+-                UseTransTickCallback = true;
++                nextTick = var.AsObjectClosureNoAddRef();
++                customTick = true;
+             }
+         }
+ 
+@@ -8056,7 +8056,10 @@
+             GiveUpdateTransHandler =
+                 static_cast<iTVPGiveUpdateTransHandler *>(handler);
+ 
+-        // hold destination and source objects
++        // Retain the accepted transition's clock and layer pair together.
++        TransTickCallback = nextTick;
++        TransTickCallback.AddRef();
++        UseTransTickCallback = customTick;
+         TransDestObj = Owner;
+         if(TransDestObj)
+             TransDestObj->AddRef();
+@@ -8173,32 +8176,33 @@
+         if(GiveUpdateTransHandler)
+             GiveUpdateTransHandler->Release(), GiveUpdateTransHandler = nullptr;
+ 
+-        // fire event
++        // Completion is synchronous. The script can start the next transition
++        // on this layer before TVPPostEvent returns. Transfer the three held
++        // references out first so cleanup only touches the completed operation,
++        // even when the script throws or the notification is suppressed.
++        struct CompletedTransition {
++            iTJSDispatch2 *dest;
++            iTJSDispatch2 *src;
++            tTJSVariantClosure clock;
++            ~CompletedTransition() {
++                clock.Release();
++                if(src)
++                    src->Release();
++                if(dest)
++                    dest->Release();
++            }
++        } completed{TransDestObj, TransSrcObj, TransTickCallback};
++        TransDestObj = TransSrcObj = nullptr;
++        TransTickCallback = tTJSVariantClosure(nullptr, nullptr);
++        UseTransTickCallback = false;
+         if(Owner && !Shutdown && transsrcalive) {
+             static ttstr eventname(TJS_W("onTransitionCompleted"));
+-
+-            // fire SYNCHRONOUS event of "onTransitionCompleted"
+             tTJSVariant param[2];
+-            param[0] = tTJSVariant(TransDestObj, TransDestObj);
+-            if(TransDestObj)
+-                TransDestObj->Release(), TransDestObj = nullptr;
+-            param[1] = tTJSVariant(TransSrcObj, TransSrcObj);
+-            if(TransSrcObj)
+-                TransSrcObj->Release(), TransSrcObj = nullptr;
+-
++            param[0] = tTJSVariant(completed.dest, completed.dest);
++            param[1] = tTJSVariant(completed.src, completed.src);
+             TVPPostEvent(Owner, Owner, eventname, 0, TVP_EPT_IMMEDIATE, 2,
+                          param);
+         }
+-
+-        // release destination and source objects
+-        if(TransDestObj)
+-            TransDestObj->Release(), TransDestObj = nullptr;
+-        if(TransSrcObj)
+-            TransSrcObj->Release(), TransSrcObj = nullptr;
+-
+-        // release TransTickCallback
+-        TransTickCallback.Release(),
+-            TransTickCallback = tTJSVariantClosure(nullptr, nullptr);
+     }
+ }
+ 
+diff --git a/cpp/plugins/motionplayer/EmotePlayer.cpp b/cpp/plugins/motionplayer/EmotePlayer.cpp
+--- a/cpp/plugins/motionplayer/EmotePlayer.cpp
++++ b/cpp/plugins/motionplayer/EmotePlayer.cpp
+@@ -45,8 +45,7 @@
+     //   2. wrap it in a temporary sticky TJS dispatch Variant
+     //   3. allocate the ABI-sized EmoteEngine and pass that temporary owner down
+     //   4. destroy the temporary Variant, then copy modulePaths
+-    // Once either pointer is stored, later ctor failure does not release it;
+-    // retaining raw fields preserves that four-reference unwind boundary.
++    // A failed load also destroys the engine before the borrowed manager.
+     EmoteObject::EmoteObject(const std::vector<ttstr> &modulePaths) {
+         // All four initializers evaluate global.kag before allocating the sole
+         // ResourceManager and pass the literal 20 MiB source-cache byte budget.
+@@ -106,12 +105,7 @@
+         _engine->applyMetadata_guess(metadata);
+     }
+ 
+-    // Four-reference normal destruction order: Engine, ResourceManager, then
+-    // the modulePaths vector as an ordinary member destructor. There is no
+-    // persistent dispatch field between Engine and ResourceManager. EmoteEngine
+-    // has no virtual/deleting destructor of its own: each raw-owner delete below
+-    // lowers to the ordinary pointee destructor followed by scalar operator
+-    // delete. EmoteObject itself is deallocated later by its D3D outer owner.
++    // Reverse member order releases the engine before its resource manager.
+     EmoteObject::~EmoteObject() = default;
+ 
+     EmoteObject *EmoteObject::clone_guess() {
+diff --git a/cpp/plugins/motionplayer/EmotePlayer.h b/cpp/plugins/motionplayer/EmotePlayer.h
+--- a/cpp/plugins/motionplayer/EmotePlayer.h
++++ b/cpp/plugins/motionplayer/EmotePlayer.h
+@@ -46,16 +46,9 @@
+     //   owning ResourceManager*，owning EmoteEngine*，vector<ttstr> paths。
+     // 64 位对象为 40B，32 位对象为 20B；各 ABI 的 RM/Engine 大小不同。
+     //
+-    // EmoteObject 在构造体内 new 唯一 ResourceManager，并用仅存在于构造
+-    // 栈上的 sticky、error=false NCB adaptor Variant 把同一对象传入 Engine；
+-    // adaptor 始终只借用该 native，创建或类型匹配失败也不回收它。正常析构
+-    // 严格执行 Engine -> ResourceManager -> paths，不能用值拷贝或
+-    // shared-state 副本代替这条所有权链。
+-    //
+-    // ResourceManager and Engine are deliberately raw owners. All four ctor
+-    // unwind paths destroy the paths vector and pending, not-yet-constructed
+-    // allocation only; they do not release either owner after its pointer was
+-    // published in the object. unique_ptr would repair that native leak edge.
++    // The script adapter borrows this object's ResourceManager. Keep the
++    // manager alive until the engine and all its players have been destroyed.
++    // Both owners unwind on construction failure, including failed loads.
+     class EmoteObject {
+     public:
+         explicit EmoteObject(const std::vector<ttstr> &modulePaths);
+@@ -82,8 +75,8 @@
+         }
+ 
+     private:
+-        std::unique_ptr<ResourceManager> _rm; // raw owner; ctor failure may leak it
+-        std::unique_ptr<EmoteEngine> _engine; // raw owner; ctor failure may leak it
++        std::unique_ptr<ResourceManager> _rm;
++        std::unique_ptr<EmoteEngine> _engine;
+         std::vector<ttstr> _modulePaths; // resource paths, refcounted handles
+     };
+ 

@@ -11,11 +11,30 @@ param(
     [switch]$Trio,
     [switch]$Interactive,
     [string]$EngineFile,
+    [string]$SharedArtifacts,
     [switch]$Offline
 )
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
-if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.3.jar' }
+if(!$WebDisplaysJar){ $WebDisplaysJar=Join-Path $project 'build\libs\WebDisplay-KRKR-2.6.6.jar' }
+function Set-RegressionInputLink([string]$Destination,[string]$SourceFile) {
+    $file=Get-Item -LiteralPath $SourceFile -Force
+    if($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular source file at $SourceFile"
+    }
+    $entry=Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    if(!$entry) {
+        New-Item -ItemType SymbolicLink -Path $Destination -Target $file.FullName -ErrorAction Stop | Out-Null
+        $entry=Get-Item -LiteralPath $Destination -Force
+    }
+    if($entry.LinkType -ne 'SymbolicLink' -or $entry.Target -ne $file.FullName -or ![IO.File]::Exists($Destination)) {
+        throw "Use a fresh test round. Expected a symbolic link to $($file.FullName) at $Destination"
+    }
+    $read=[IO.File]::OpenRead($Destination)
+    try { if($read.Length -ne $file.Length){throw "Incomplete linked file at $Destination"} }
+    finally { $read.Dispose() }
+    return $file.FullName
+}
 $base=Join-Path $PSScriptRoot "run\dedicated\$Round"
 $signals=Join-Path $base 'signals'
 $test=Join-Path $base $Role
@@ -25,6 +44,8 @@ $library=Join-Path $run 'config\webdisplay-krkr'
 $java=Join-Path $test 'src\main\java\krkrcraft\test'
 $meta=Join-Path $test 'src\main\resources\META-INF'
 $server=$Role -eq 'server'
+$zipInput=$null
+$wasmInput=$null
 $backgroundPeer=$Trio -and !$server -and !$Interactive
 if($Role -eq 'third' -and !$Trio){ throw 'Third client requires -Trio' }
 $players=if($Trio){3}else{2}
@@ -56,19 +77,18 @@ spawn-monsters=false
 "@)
 }
 if(!$server -and !(Test-Path -LiteralPath "$signals\boot-$Phase")) { throw 'Start server first' }
-if($Phase -eq 1 -and ($Preinstalled -or $Role -eq 'host')){
+# A preinstalled dedicated server also needs the local game to populate its own LIST.
+if($Preinstalled -or $Role -eq 'host'){
     if(![IO.File]::Exists($GalPackage)){ throw 'A local game ZIP is required' }
+    $zipInput=Set-RegressionInputLink "$library\LocalGame.zip" $GalPackage
     $label=if($Preinstalled){'installed'}else{'transfer'}
     [IO.File]::WriteAllText("$signals/$label-$Role","1")
-    if(!(Test-Path "$library/LocalGame.zip")){
-        New-Item -ItemType HardLink -Path "$library/LocalGame.zip" -Target (Resolve-Path -LiteralPath $GalPackage).Path|Out-Null
-    }
 }
 if(!$Preinstalled -and $Phase -eq 1 -and $Role -ne 'host' -and (Get-ChildItem -LiteralPath $library -Force)){ throw "Expected an empty library in $library" }
 Get-ChildItem -LiteralPath $library -Force | Select-Object Name,Length | Out-String | Set-Content -LiteralPath "$test\before-$Phase.txt"
 $extra = Get-ChildItem -LiteralPath $mods -File -Filter '*.jar' | Where-Object { $_.Name -ne (Split-Path -Leaf $WebDisplaysJar) }
 if ($extra) { throw "Test requires a clean round with only WebDisplay-KRKR in $mods" }
-Copy-Item -LiteralPath $WebDisplaysJar -Destination $mods -Force
+$null=Set-RegressionInputLink (Join-Path $mods (Split-Path -Leaf $WebDisplaysJar)) $WebDisplaysJar
 Copy-Item -LiteralPath "$PSScriptRoot\src\main\resources\META-INF\neoforge.mods.toml" -Destination $meta
 Copy-Item -LiteralPath "$PSScriptRoot\settings.gradle","$PSScriptRoot\build.gradle" -Destination $test
 if ($server) {
@@ -95,7 +115,7 @@ if ($server) {
     }
     if ($EngineFile) {
         [IO.Directory]::CreateDirectory("$library\.runtime")|Out-Null
-        Copy-Item -LiteralPath $EngineFile -Destination "$library\.runtime\index.wasm"
+        $wasmInput=Set-RegressionInputLink "$library\.runtime\index.wasm" $EngineFile
     }
     $task='runClient'
 }
@@ -105,7 +125,24 @@ if(!(Test-Path -LiteralPath "$run\config\webdisplays_common.toml")){
 $opts=@('-p',$test,'--console','plain',"-Ppeer=$Role","-Pround=$Phase","-Psignals=$signals")
 if($Trio){$opts+=@('-Ptrio=true','--max-workers=2')}
 if(!$server){ $opts+="-PtestLibraries=$Libraries" }
+if($zipInput){ $opts+="-PzipInput=$zipInput" }
+if($wasmInput){ $opts+="-PwasmInput=$wasmInput" }
 if($Offline){ $opts+='--offline' }
+# Only reuse the integration project's own, already generated ModDev artifacts.
+# Do not permit Gradle to regenerate them through a shared symlink.
+if($SharedArtifacts){
+    if(!$Offline){throw 'SharedArtifacts requires an offline run'}
+    $pattern="(?m)^\s*version\s*=\s*'(\d+\.\d+\.\d+)'\s*$"
+    if([IO.File]::ReadAllText("$PSScriptRoot\build.gradle") -notmatch $pattern){throw 'Missing NeoForge version'}
+    $version=$Matches[1]
+    $artifacts=Join-Path $test 'build\moddev\artifacts'
+    [IO.Directory]::CreateDirectory($artifacts)|Out-Null
+    foreach($suffix in '','-merged','-sources','-client-extra-aka-minecraft-resources'){
+        $fileName="neoforge-$version$suffix.jar"
+        $null=Set-RegressionInputLink (Join-Path $artifacts $fileName) (Join-Path $SharedArtifacts $fileName)
+    }
+    $opts+=@('-x','createMinecraftArtifacts')
+}
 $log=Join-Path $test "phase-$Phase.log"
 Write-Output "$Role phase $Phase log $log"
 & "$project\gradlew.bat" @opts $task *> $log

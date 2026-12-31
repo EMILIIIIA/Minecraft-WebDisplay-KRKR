@@ -115,6 +115,43 @@ public final class GalLibraryChecks {
         var canonical = Files.createDirectory(dir.resolve("canonical"));
         var canonicalZip = zip(canonical.resolve("standard.zip"),Map.of("data.xp3",sound,"other.xp3",main));
         check(one(canonical).path().equals(canonicalZip),"standard ZIP was repacked");
+        if(Boolean.getBoolean("wdtest.checkLinks")){
+            var linked=Files.createDirectory(dir.resolve("symlinks"));
+            var source=canonicalZip.toRealPath();
+            var link=Files.createSymbolicLink(linked.resolve("LocalGame.zip"),source);
+            check(GalLibrary.scan(linked).isEmpty(),"unapproved link accepted");
+            try{
+                System.setProperty("wdtest.zipInput",source.toString());
+                var item=one(linked);
+                check(item.path().equals(source)&&item.label().equals("LocalGame"),"expected pinned source and local label");
+                check(!Files.exists(linked.resolve(".cache")),"linked input was copied");
+                System.setProperty("wdtest.zipInput",archive.toRealPath().toString());
+                check(GalLibrary.scan(linked).isEmpty(),"cached link taken despite changed launch option");
+                Files.delete(link);
+                Files.createSymbolicLink(link,archive.toRealPath());
+                check(GalLibrary.scan(linked).isEmpty(),"linked ZIP repacked");
+                check(!Files.exists(linked.resolve(".cache")),"repack left a cache file");
+                check(Files.isRegularFile(source),"link handling touched source");
+                var engine=Path.of(System.getProperty("wdtest.engineSource")).toRealPath();
+                Path cache=GalRuntime.cacheFile(linked);
+                Files.createDirectories(cache.getParent());
+                Files.createSymbolicLink(cache,engine);
+                try{
+                    GalRuntime.install(linked,null);
+                    throw new AssertionError("unapproved engine link accepted");
+                }catch(IOException expected){ check(Files.isSymbolicLink(cache),"changed engine link"); }
+                System.setProperty("wdtest.wasmInput",engine.toString());
+                check(GalRuntime.install(linked,null).equals(engine),"verified linked engine not used");
+                System.setProperty("wdtest.wasmInput",source.toString());
+                try{
+                    GalRuntime.install(linked,null);
+                    throw new AssertionError("wrong engine link accepted");
+                }catch(IOException expected){ check(GalRuntime.verified(engine),"changed linked engine"); }
+            }finally{
+                System.clearProperty("wdtest.wasmInput");
+                System.clearProperty("wdtest.zipInput");
+            }
+        }
 
         var ambiguous = Files.createDirectory(dir.resolve("ambiguous"));
         var folder = Files.createDirectory(ambiguous.resolve("game"));

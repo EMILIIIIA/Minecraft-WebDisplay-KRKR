@@ -1,0 +1,108 @@
+diff --git a/cpp/core/visual/GraphicsLoaderIntf.cpp b/cpp/core/visual/GraphicsLoaderIntf.cpp
+--- a/cpp/core/visual/GraphicsLoaderIntf.cpp
++++ b/cpp/core/visual/GraphicsLoaderIntf.cpp
+@@ -46,8 +46,21 @@
+                   tTVPGraphicLoadMode mode);
+ void TVPLoadHeaderPVRv3(void *formatdata, tTJSBinaryStream *src,
+                         iTJSDispatch2 **dic);
+ 
++#ifdef __EMSCRIPTEN__
++namespace {
++    // Preserve the normal script error. Only an unrecognized input format
++    // qualifies for fallback, never an I/O failure or a decoder error.
++    class tTVPUnrecognizedImage final : public eTJSError {
++    public:
++        tTVPUnrecognizedImage() :
++            eTJSError(TVPFormatMessage(TVPImageLoadError,
++                                       TJS_W("Invalid image"))) {}
++    };
++}
++#endif
++
+ static void TVPLoadGraphicRouter(void *formatdata, void *callbackdata,
+                                  tTVPGraphicSizeCallback sizecallback,
+                                  tTVPGraphicScanLineCallback scanlinecallback,
+                                  tTVPMetaInfoPushCallback metainfopushcallback,
+@@ -86,9 +99,13 @@
+             return CALL_LOAD_FUNC(TVPLoadPVRv3);
+         }
+ #undef CALL_LOAD_FUNC
+     }
++#ifdef __EMSCRIPTEN__
++    throw tTVPUnrecognizedImage();
++#else
+     TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("Invalid image"));
++#endif
+ }
+ 
+ static void TVPLoadHeaderRouter(void *formatdata, tTJSBinaryStream *src,
+                                 iTJSDispatch2 **dic) {
+@@ -1985,8 +2002,32 @@
+ 
+     return ret;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// A motion container can reach Layer.loadImages when a game expects a
++// graphic layer in place of a motion player. Honor all normal loaders first.
++// Look for a companion still using the engine's own extension search order.
++void TVPLoadLayerGraphic(iTVPBaseBitmap *dest, const ttstr &name,
++                         tjs_int key, ttstr *province, iTJSDispatch2 **meta) {
++    try {
++        TVPLoadGraphic(dest, name, key, 0, 0, glmNormal, province, meta);
++    } catch(const tTVPUnrecognizedImage &) {
++        const ttstr ext = TVPExtractStorageExt(name).AsLowerCase();
++        if(ext != TJS_W(".mtn") || TVPGetGraphicLoadHandler(ext))
++            throw;
++
++        ttstr still = TVPChopStorageExt(name);
++        if(TVPExtractStorageName(still).IsEmpty() ||
++           !TVPGuessGraphicLoadHandler(still))
++            throw;
++
++        // The ordinary cache entry belongs to the still, never the motion.
++        TVPLoadGraphic(dest, still, key, 0, 0, glmNormal, province, meta);
++    }
++}
++#endif
++
+ class TVPGraphicPreload {
+ public:
+     struct tImgInfo {
+         ttstr filename;
+diff --git a/cpp/core/visual/GraphicsLoaderIntf.h b/cpp/core/visual/GraphicsLoaderIntf.h
+--- a/cpp/core/visual/GraphicsLoaderIntf.h
++++ b/cpp/core/visual/GraphicsLoaderIntf.h
+@@ -307,8 +307,14 @@
+                           ttstr *provincename = nullptr,
+                           iTJSDispatch2 **metainfo = nullptr);
+ // throws exception when this function can not handle the file
+ //---------------------------------------------------------------------------
++
++#ifdef __EMSCRIPTEN__
++extern void TVPLoadLayerGraphic(iTVPBaseBitmap *dest, const ttstr &name,
++                                tjs_int key, ttstr *province,
++                                iTJSDispatch2 **meta);
++#endif
+ 
+ extern void TVPLoadGraphicProvince(tTVPBaseBitmap *dest, const ttstr &name,
+                                    tjs_int keyidx, tjs_uint desw,
+                                    tjs_uint desh);
+diff --git a/cpp/core/visual/LayerIntf.cpp b/cpp/core/visual/LayerIntf.cpp
+--- a/cpp/core/visual/LayerIntf.cpp
++++ b/cpp/core/visual/LayerIntf.cpp
+@@ -2854,10 +2854,14 @@
+ 
+     ttstr provincename;
+     iTJSDispatch2 *metainfo = nullptr;
+ 
++#ifdef __EMSCRIPTEN__
++    TVPLoadLayerGraphic(MainImage, name, colorkey, &provincename, &metainfo);
++#else
+     TVPLoadGraphic(MainImage, name, colorkey, 0, 0, glmNormal, &provincename,
+                    &metainfo);
++#endif
+     try {
+ 
+         InternalSetImageSize(MainImage->GetWidth(), MainImage->GetHeight());
+ 

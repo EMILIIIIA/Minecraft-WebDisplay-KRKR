@@ -1,0 +1,57 @@
+// No game resources. The next crossfade can be started synchronously by
+// the callback for the previous one. Check both event arguments, not just
+// the event count. Consecutive stops occur after each callback has returned.
+global.wdTransitionTest=%[
+    "started"=>0, "ended"=>0, "lostDest"=>0, "lostSrc"=>0,
+    "next"=>0, "manual"=>false, "tree"=>false
+];
+class WDTransitionTestLayer extends Layer {
+    function WDTransitionTestLayer(win,parent) {
+        super.Layer(win,parent);
+        setSize(16,16);
+        setImageSize(16,16);
+    }
+    function startTestTransition() {
+        var t=global.wdTransitionTest;
+        beginTransition("crossfade",t.tree,t.src,%["time"=>500,"selfupdate"=>t.manual]);
+        t.started++;
+    }
+    function onTransitionCompleted(dest,src) {
+        var t=global.wdTransitionTest;
+        t.ended++;
+        if(!(dest===t.dest))t.lostDest++;
+        if(!(src===t.src))t.lostSrc++;
+        if(t.next>0) {
+            t.next--;
+            startTestTransition();
+        }
+    }
+}
+global.transitionTestResult=function(win,parent) {
+    var t=global.wdTransitionTest;
+    t.src=new WDTransitionTestLayer(win,parent);
+    t.dest=new WDTransitionTestLayer(win,parent);
+    t.src.visible=false;
+    t.dest.visible=true;
+    // First exercise independent transitions as a control. Run chained
+    // callbacks in both idle-hook and self-updated modes, with/without trees.
+    for(var i=0;i<4;i++) {
+        t.manual=i&1;
+        t.tree=(i>>1)&1;
+        for(var j=0;j<4;j++) {
+            t.dest.startTestTransition();
+            t.dest.stopTransition();
+        }
+        if(t.ended!=t.started || t.lostDest || t.lostSrc)
+            return "control "+[t.started,t.ended,t.lostDest,t.lostSrc].join("/");
+        for(var j=0;j<8;j++) {
+            t.next=2;
+            t.dest.startTestTransition();
+            for(var k=0;k<3;k++) t.dest.stopTransition();
+            if(t.next || t.ended!=t.started || t.lostDest || t.lostSrc)
+                return "chain "+[t.started,t.ended,t.lostDest,t.lostSrc].join("/");
+        }
+    }
+    t.src=t.dest=void;
+    return ""+t.ended;
+};

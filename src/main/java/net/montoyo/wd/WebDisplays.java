@@ -199,13 +199,20 @@ public class WebDisplays {
         }
     }
 
+    // A dedicated server may report the empty path for its working directory.
+    // File(emptyParent, child) resolves at the drive root on Windows. Make
+    // the parent absolute first so both loading and saving use this instance.
+    private static File serverDirectory(Level level) {
+        return Objects.requireNonNull(level.getServer()).getServerDirectory().toAbsolutePath().toFile();
+    }
+
     @SubscribeEvent
     public void onWorldLoad(LevelEvent.Load ev) {
         if (ev.getLevel() instanceof Level level) {
             if (ev.getLevel().isClientSide() || level.dimension() != Level.OVERWORLD)
                 return;
 
-            File worldDir = Objects.requireNonNull(ev.getLevel().getServer()).getServerDirectory().toFile();
+            File worldDir = serverDirectory(level);
             File f = new File(worldDir, "wd_next.txt");
 
             if (f.exists()) {
@@ -256,7 +263,7 @@ public class WebDisplays {
         if(ev.getLevel() instanceof Level level) {
             if (ev.getLevel().isClientSide() || level.dimension() != Level.OVERWORLD)
                 return;
-            File f = new File(Objects.requireNonNull(ev.getLevel().getServer()).getServerDirectory().toFile(), "wd_next.txt");
+            File f = new File(serverDirectory(level), "wd_next.txt");
 
             try {
                 BufferedWriter bw = new BufferedWriter(new FileWriter(f));

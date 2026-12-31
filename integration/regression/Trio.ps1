@@ -6,6 +6,7 @@ param(
     [string]$Action,
     [ValidateSet('STOP','WAIT','MENU','CHOICE','NOTICE','MOVIE')][string]$Expect,
     [string]$Tag,
+    [switch]$BeforeGuest,
     [switch]$Finish,
     [int]$Timeout=25
 )
@@ -13,6 +14,16 @@ $ErrorActionPreference='Stop'
 $dir=Join-Path $PSScriptRoot "..\run\dedicated\$Round\signals"
 $roles='host','guest','third'
 if(!(Test-Path -LiteralPath "$dir\boot-1") -or (Test-Path -LiteralPath "$dir\halt-1")){throw "No running fixture for $Round"}
+if($BeforeGuest){
+    if($Finish -or $Peer -eq 'guest' -or !(Test-Path -LiteralPath "$dir\late-guest") -or
+            (Test-Path -LiteralPath "$dir\release-guest") -or (Test-Path -LiteralPath "$dir\vm-1-guest-1")){
+        throw 'Expected a delayed guest who has never entered this room'
+    }
+    $roles='host','third'
+}
+if($Action -eq 'reconnect' -and $Peer -notin @('guest','third')){
+    throw 'Reconnect requires a single background visitor'
+}
 if($Finish){
     if($Action -or $Expect){throw 'Finish must run after the final assertion'}
     [IO.File]::WriteAllText("$dir\finish-1",'1')
@@ -57,7 +68,8 @@ do {
         if(!(Test-Path -LiteralPath $path)){throw "Timed out waiting for $Expect at $role, sample $key"}
         [IO.File]::ReadAllText($path)
     }
-    $same=$samples[0] -ceq $samples[1] -and $samples[0] -ceq $samples[2]
+    $same=$samples.Count -eq $roles.Count -and
+        @($samples | Where-Object {$_ -cne $samples[0]}).Count -eq 0
     $expected=switch($Expect){
         'NOTICE' {'mode=PAUSE, tag=wd-notice/'}
         'MOVIE' {'mode=RUN, tag=(sysmovie|movie|playvideo|wm),'}
@@ -74,8 +86,8 @@ do {
                         if($id -match '^[0-9]+$' -and $id -ne $previousInvite[$role]){$id}
                     }
                 }
-                if(@($invites).Count -ne 3 -or @($invites|Sort-Object -Unique).Count -ne 1){continue}
-                "INVITE $($invites[0]) x3"
+                if(@($invites).Count -ne $roles.Count -or @($invites|Sort-Object -Unique).Count -ne 1){continue}
+                "INVITE $($invites[0]) x$($roles.Count)"
             }
             "MATCH $key "+($samples[0] -replace '^.*mode=([^,]+), tag=([^,]+).*dialogue=(.{10}).*chart=([^,]*).*','$1 $2 $3 $4')
             return

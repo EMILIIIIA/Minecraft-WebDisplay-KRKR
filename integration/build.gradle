@@ -16,6 +16,8 @@ neoForge {
     runs {
         server {
             server()
+            if (providers.gradleProperty('zipInput').isPresent())
+                systemProperty 'wdtest.zipInput', providers.gradleProperty('zipInput').get()
             systemProperty 'wdtest.trio', providers.gradleProperty('trio').getOrElse('false')
             jvmArgument '-Xlog:class+load=info:file=wd-classes.log'
             gameDirectory = runDir
@@ -25,6 +27,10 @@ neoForge {
         }
         client {
             client()
+            ['zipInput','wasmInput'].each { key ->
+                if (providers.gradleProperty(key).isPresent())
+                    systemProperty "wdtest.$key", providers.gradleProperty(key).get()
+            }
             systemProperty 'wdtest.trio', providers.gradleProperty('trio').getOrElse('false')
             gameDirectory = runDir
             systemProperty 'wdtest.branch', providers.gradleProperty('branch').getOrElse('false')

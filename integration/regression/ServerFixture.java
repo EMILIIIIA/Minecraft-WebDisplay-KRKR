@@ -19,7 +19,7 @@ import java.nio.file.*;
 public final class ServerFixture {
     static final Path dir=Path.of(System.getProperty("wdtest.signals"));
     static final String phase=System.getProperty("wdtest.round");
-    long boot;
+    long boot,watchdogMillis=3_300_000L;
     boolean away;
     boolean placed,guestReady,stopping,rebuild;
     final boolean trio=Boolean.getBoolean("wdtest.trio");
@@ -47,6 +47,11 @@ public final class ServerFixture {
             if(net.neoforged.fml.ModList.get().isLoaded("mcef"))
                 throw new IllegalStateException("Dedicated regression must run without MCEF");
             if(!s.isDedicatedServer() || !"127.0.0.1".equals(s.getLocalIp())) throw new IllegalStateException("Need loopback dedicated server");
+            if(trio&&Files.isRegularFile(dir.resolve("duration-minutes"))){
+                int n=Integer.parseInt(Files.readString(dir.resolve("duration-minutes")).trim());
+                if(n<52||n>240)throw new IllegalArgumentException("invalid soak duration");
+                watchdogMillis=(n+3)*60_000L;
+            }
             CommonConfig.Browser.homepage="about:blank";
             if(!phase.equals("1")){
                 wall=BlockPos.of(Long.parseLong(Files.readString(dir.resolve("wall"))));
@@ -74,7 +79,7 @@ public final class ServerFixture {
                 mark("online-at-stop",count);
                 mark("halt-"+phase,"clean");stopping=true;s.halt(false);return;
             }
-            if(Files.exists(dir.resolve("stop-"+phase)) || System.currentTimeMillis()-boot>3300000L){
+            if(Files.exists(dir.resolve("stop-"+phase)) || System.currentTimeMillis()-boot>watchdogMillis){
                 mark("halt-"+phase,"clean");stopping=true;s.halt(false);return;
             }
             var host=s.getPlayerList().getPlayerByName("WDHost");

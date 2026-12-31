@@ -35,6 +35,16 @@ public final class Peer {
     private static final boolean TRIO=Boolean.getBoolean("wdtest.trio");
     private static final Path DIR=Path.of(System.getProperty("wdtest.signals"));
     private static final BlockSide FACE=BlockSide.SOUTH;
+    // The opt-in soak watchdog is local test configuration, never a room setting.
+    private static long timeoutNanos(){
+        if(!TRIO||!sent("duration-minutes"))return 3_200_000_000_000L;
+        try{
+            int n=Integer.parseInt(Files.readString(DIR.resolve("duration-minutes")).trim());
+            check(n>=52&&n<=240,"invalid soak duration");
+            return (n+2)*60_000_000_000L;
+        }catch(IOException e){throw new IllegalStateException(e);}
+    }
+    private static final long TIMEOUT_NANOS=timeoutNanos();
     private static void log(String str){System.out.println("WD_TEST "+System.currentTimeMillis()+" "+str);}
     private static void check(boolean b,String msg){if(!b)throw new AssertionError(msg);}
     private static boolean sent(String s){return Files.isRegularFile(DIR.resolve(s));}
@@ -57,6 +67,17 @@ public final class Peer {
         volatile boolean complete;
         volatile long transferred;
         long t0,enter;
+        private static final String LAYOUT_CAP="dialogue-layout-1";
+        private boolean layoutPeer,layoutServer;
+        private boolean frame(String text,boolean optional){
+            if(!text.matches("[1-9][0-9]{0,9}(,[0-9]{1,5}){0,6}"))return false;
+            var f=text.split(",");
+            if(f.length==1)return optional;
+            if(f.length!=7)return false;
+            int w=Integer.parseInt(f[1]),h=Integer.parseInt(f[2]),mw=Integer.parseInt(f[3]),mh=Integer.parseInt(f[4]);
+            return w<=16384&&h<=16384&&mw>0&&mh>0&&mh<=h/2&&mw<=w&&
+                    Integer.parseInt(f[5])+mw<=w+w/64&&Integer.parseInt(f[6])+mh<=h+h/64;
+        }
         private synchronized void watch(Object payload,boolean inbound){
             if(!(payload instanceof net.montoyo.wd.gal.GalPacket p))return;
             if(p.op()==net.montoyo.wd.gal.GalPacket.Op.KEY||p.op()==net.montoyo.wd.gal.GalPacket.Op.APPLY)
@@ -64,11 +85,31 @@ public final class Peer {
             counts.merge((inbound?"rx-":"tx-")+p.op(),1,Integer::sum);
             if(p.op()==net.montoyo.wd.gal.GalPacket.Op.STATE){
                 maxState=Math.max(maxState,p.data().length);
-                if(inbound||!p.text().matches("[0-9]{1,10}")||p.data().length==0||p.data().length>8192)unexpected=true;
+                int at=p.text().indexOf(':');
+                String probe=at<0?p.text():p.text().substring(0,at);
+                if(inbound||!probe.matches("[0-9]{1,10}")||p.data().length==0||p.data().length>8192)unexpected=true;
+                if(at>=0&&(!layoutServer||!frame(p.text().substring(at+1),true)))unexpected=true;
             }else{
                 switch(p.op()){
-                    case READY -> {log("READY "+p.value());if(p.value()==2)active=System.nanoTime();}
-                    case LOAD_ROOM, HOT_LOAD -> {load=System.nanoTime();bytes=0;tail=0;}
+                    case READY -> {
+                        log("READY "+p.value());
+                        if(p.value()==2)active=System.nanoTime();
+                        if(p.value()==1)layoutPeer=LAYOUT_CAP.equals(p.text());
+                    }
+                    case DIALOGUE_LAYOUT -> {
+                        if(!inbound||!layoutPeer)unexpected=true;
+                        if(p.value()==-1){
+                            if(!LAYOUT_CAP.equals(p.text())||p.data().length!=0)unexpected=true;
+                            else layoutServer=true;
+                        }else if(!layoutServer||p.value()<0||p.data().length==0||p.data().length>8192||
+                                !frame(p.text().replace(':',','),false)||p.text().indexOf(':')<=0)unexpected=true;
+                    }
+                    case LOAD_ROOM, HOT_LOAD -> {
+                        load=System.nanoTime();bytes=0;tail=0;
+                        String n=p.text().replace(':',',');
+                        if(!inbound||!frame(n,true)||p.data().length==0||p.data().length>8192||
+                                (n.contains(",")&&(!layoutServer||!p.op().name().equals("LOAD_ROOM")||p.text().indexOf(':')<=0)))unexpected=true;
+                    }
                     case POINTER, POINTER_ACK -> {
                         boolean dispatch=p.op()==net.montoyo.wd.gal.GalPacket.Op.POINTER;
                         if(inbound!=dispatch||p.data().length==0||p.data().length>8192)unexpected=true;
@@ -127,7 +168,10 @@ public final class Peer {
             log("PROTOCOL "+counts+" unexpected="+unexpected+" bytes="+transferred+" saved="+saved+" failed="+failed);
         }
     }
-    private final Protocol protocol=new Protocol();
+    private Protocol protocol=new Protocol();
+    private int joins,attempts;
+    private boolean reconnecting;
+    private long connectStarted;
     private WDClientBrowser browser;
     private static void snap(Minecraft mc,String name){
         Screenshot.grab(mc.gameDirectory,name+".png",mc.getMainRenderTarget(),msg->{});
@@ -307,6 +351,19 @@ public final class Peer {
         log("command "+command+" "+cmd);
         var s=browser==null?null:browser.storyState;
         switch(a[0]){
+            case "reconnect" -> {
+                // Close the actual client session. A new network connection must not
+                // retain a title click, a room slot or a browser from the old one.
+                check(TRIO&&!HOST&&BACKGROUND&&stage==7,"background visitor required");
+                protocol.stats();
+                log("disconnect for new session");
+                reconnecting=true;
+                mc.level.disconnect();
+                mc.disconnect();
+                mc.setScreen(new TitleScreen());
+                stage=23;ticks=0;
+                return;
+            }
             case "freshProfile" -> {
                 // Only the isolated fixture can rotate its loopback origin. Keep
                 // the old IndexedDB intact, like another player joining instead.
@@ -489,13 +546,18 @@ public final class Peer {
         if(done)return;
         Minecraft mc=Minecraft.getInstance();
         try{
-            check((System.nanoTime()-boot)<3200000000000L&&!sent("abort-"+PH),"timeout or abort");
+            check((System.nanoTime()-boot)<TIMEOUT_NANOS&&!sent("abort-"+PH),"timeout or abort");
             if(BACKGROUND)verifyWindow(mc);
 
             if(ticks++%600==599)log("waiting stage="+stage+" screen="+mc.screen+" state="+(browser==null?null:browser.storyState));
             if(stage==0){
                 if(!(mc.screen instanceof TitleScreen)||!MCEF.isInitialized()||mc.getOverlay()!=null)return;
-                int port=Integer.parseInt(read("port"));
+                if(TRIO&&"guest".equals(ROLE)&&sent("late-guest")&&!sent("release-guest")&&!sent("finish-"+PH))return;
+                String portKey=TRIO&&sent("port-"+ROLE)?"port-"+ROLE:"port";
+                int port=Integer.parseInt(read(portKey));
+                check(port>0&&port<=65535,"invalid local port");
+                connectStarted=System.currentTimeMillis();
+                log("connect start attempt="+(++attempts)+" local="+portKey);
                 var entry=new ServerData("local","127.0.0.1:"+port,ServerData.Type.LAN);
                 ConnectScreen.startConnecting(mc.screen,mc,new ServerAddress("127.0.0.1",port),entry,false,null);
                 stage++;ticks=0;return;
@@ -504,6 +566,25 @@ public final class Peer {
                 protocol.stats();stage=21;ticks=0;
                 if(mc.level!=null){mc.level.disconnect();mc.disconnect();}
                 mc.setScreen(new TitleScreen());
+                return;
+            }
+            if(stage==23){
+                if(ticks>=320)throw new IllegalStateException("test session did not close");
+                if(ticks<65||mc.level!=null||browser!=null&&!browser.hasClosed())return;
+                if(browser!=null&&!wasClosed)log("VM closed "+instance);
+                browser=null;wasClosed=false;last="";invitation="";
+                burst=followTicks=0;
+                protocol=new Protocol();
+                stage=0;ticks=0;
+                return;
+            }
+            if(stage==1&&mc.level==null&&mc.screen instanceof net.minecraft.client.gui.screens.DisconnectedScreen){
+                log("join interrupted before level afterMs="+(System.currentTimeMillis()-connectStarted));
+                if(!TRIO||!sent("retry-join-"+ROLE)||sent("retried-"+ROLE))
+                    throw new IllegalStateException("connection closed before entering test world");
+                signal("retried-"+ROLE);
+                mc.setScreen(new TitleScreen());
+                stage=23;ticks=0;
                 return;
             }
             if(stage==22){
@@ -522,7 +603,8 @@ public final class Peer {
                 check(mc.getSingleplayerServer()==null,"unexpected integrated server");
                 mc.getConnection().getConnection().channel().pipeline().addBefore("packet_handler","wd_test_gal",protocol);
                 log("joined "+mc.player.getName().getString()+" pid="+ProcessHandle.current().pid());
-                MCEF.getClient().addDisplayHandler(new org.cef.handler.CefDisplayHandlerAdapter(){
+                log("join completed attempt="+attempts+" joined="+(++joins)+" connectMs="+(System.currentTimeMillis()-connectStarted));
+                if(joins==1)MCEF.getClient().addDisplayHandler(new org.cef.handler.CefDisplayHandlerAdapter(){
                     @Override public void onTitleChange(org.cef.browser.CefBrowser b,String title){
                         if(title.startsWith("wdtest/")||title.startsWith("space/"))log(title);
                     }
@@ -533,9 +615,10 @@ public final class Peer {
                         return false;
                     }
                 });
+                if(reconnecting){reconnecting=false;signal("reconnected-"+ROLE+"-"+joins);}
                 stage++;ticks=0;return;
             }
-            if(!sent("wall-"+PH)||(!HOST&&!sent("guest-"+PH)))return;
+            if(!sent("wall-"+PH)||(!HOST&&!sent((TRIO?ROLE:"guest")+"-"+PH)))return;
             if(browser!=null&&browser.hasClosed()&&!wasClosed){wasClosed=true;log("VM closed "+instance);}
             var wall=BlockPos.of(Long.parseLong(read("wall")));
             if(!(mc.level.getBlockEntity(wall) instanceof ScreenBlockEntity panel))return;
@@ -553,7 +636,7 @@ public final class Peer {
                     mc.player.lookAt(net.minecraft.commands.arguments.EntityAnchorArgument.Anchor.EYES,
                         net.montoyo.wd.compat.ScreenSpace.center(wall,FACE,data));
                     if(!HOST){signal(TRIO?"at-screen-"+ROLE:"at-screen-"+PH);stage=7;ticks=0;return;}
-                    if(TRIO&&(!sent("at-screen-guest")||!sent("at-screen-third")))return;
+                    if(TRIO&&(!sent("at-screen-third")||(!sent("at-screen-guest")&&!sent("late-guest"))))return;
                     mc.setScreen(new GalMenu(null,panel,FACE));
                     if(RESUME||sent("installed-host")){stage=6;ticks=0;return;}
                 }
